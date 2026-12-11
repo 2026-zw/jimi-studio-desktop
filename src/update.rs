@@ -2,7 +2,7 @@ use std::io;
 
 use serde_json::{json, Value};
 
-const REPO: &str = "Lukazan001/jimi-studio-desktop";
+const REPO: &str = "2026-zw/jimi-studio-desktop";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 fn version(value: &str) -> Option<[u64; 3]> {

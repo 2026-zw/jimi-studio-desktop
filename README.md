@@ -1,6 +1,6 @@
 # 芯工坊串口工作台
 
-在 Windows 上进入本目录运行 `pnpm install --frozen-lockfile` 和 `.\build.ps1`，然后打开 `target\desktop\release\芯工坊.exe`。发布目录内的界面资源、WebView2 加载器和 Agent 工具随主程序一起使用。运行需要 Microsoft Edge WebView2。下载版可在 [GitHub Releases](https://github.com/Lukazan001/jimi-studio-desktop/releases) 获取，解压到非 C 盘目录后运行。应用设置中的「检查更新」会读取同一个仓库的正式版本，发现新版时可打开发布页下载安装包。
+在 Windows 上进入本目录运行 `pnpm install --frozen-lockfile` 和 `.\build.ps1`，然后打开 `target\desktop\release\芯工坊.exe`。发布目录内的界面资源、WebView2 加载器和 Agent 工具随主程序一起使用。运行需要 Microsoft Edge WebView2。下载版可在 [GitHub Releases](https://github.com/2026-zw/jimi-studio-desktop/releases) 获取，解压到非 C 盘目录后运行。应用设置中的「检查更新」会读取同一个仓库的正式版本，发现新版时可打开发布页下载安装包。
 
 监控默认使用 115200 bps。断开设备后可以为该串口设置波特率，重连时应用会使用保存的设置。终端可发送文本或 HEX，指定行结束符，按上下方向键查看当前设备的指令历史。切换端口后可以连接第二台，已有会话继续采集。「对照设备」可并排查看两台设备。点击断开只释放当前端口。
 

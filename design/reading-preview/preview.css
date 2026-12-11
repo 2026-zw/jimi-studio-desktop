@@ -390,15 +390,17 @@ h1,h2,p { margin:0 }
 .cleanup-errors { overflow-wrap:anywhere }
 .trash-clear { color:#9a2c36; background:#f8ebed; }
 .trash-clear:not(:disabled):hover { color:#76222a; background:#f5e0e4; }
-.download-toast { position:fixed; right:clamp(10px,2vw,24px); bottom:42px; z-index:11; width:min(390px,calc(100% - 20px)); padding:12px 14px; border-radius:10px; color:var(--ink); background:var(--paper); box-shadow:0 6px 24px #1f355326 }
-.download-toast-title { display:flex; align-items:center; gap:7px }
-.download-toast-title strong { flex:1 }
-.download-toast-title button { min-height:26px; padding:3px 5px }
-.download-toast p { font-size:var(--text-caption); overflow-wrap:anywhere; margin-top:4px }
+.toast-stack { position:fixed; right:clamp(10px,2vw,24px); bottom:42px; z-index:11; width:min(390px,calc(100% - 20px)); display:grid; gap:8px; pointer-events:none }
+.studio-toast { padding:12px 14px; border-radius:10px; color:var(--ink); background:var(--paper); box-shadow:0 6px 24px #1f355326; pointer-events:auto }
+.studio-toast-title { display:flex; align-items:center; gap:7px }
+.studio-toast-title strong { flex:1 }
+.studio-toast-title button { min-height:26px; padding:3px 5px }
+.studio-toast p { font-size:var(--text-caption); overflow-wrap:anywhere; margin-top:4px }
+.studio-toast > .share-action { margin-top:8px }
 .download-toast > button { padding-inline:0; min-height:28px; margin-top:3px }
-.download-toast-enter-active,.download-toast-leave-active { transition:opacity .15s ease }
-.download-toast-enter-from,.download-toast-leave-to { opacity:0 }
-@media(prefers-reduced-motion:reduce) { .download-toast-enter-active,.download-toast-leave-active { transition:none } }
+.studio-toast-enter-active,.studio-toast-leave-active { transition:opacity .15s ease }
+.studio-toast-enter-from,.studio-toast-leave-to { opacity:0 }
+@media(prefers-reduced-motion:reduce) { .studio-toast-enter-active,.studio-toast-leave-active { transition:none } }
 .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap }
 @media(max-width:800px) {
   .paired .session-heading > div:first-child span { display:none }

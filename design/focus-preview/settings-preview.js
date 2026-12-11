@@ -1,4 +1,4 @@
-import { onUnmounted, reactive, ref } from 'vue';
+import { onMounted, onUnmounted, reactive, ref } from 'vue';
 import { desktopCall, isDesktop } from './desktop-preview';
 
 export function useDesktopSettings() {
@@ -14,21 +14,40 @@ export function useDesktopSettings() {
   const cleanupMessage = ref('');
   const cleanupFailures = ref([]);
   const download = reactive({ id: '', busy: false, path: '', error: '' });
-  const softwareUpdate = reactive({ busy: false, error: '', result: null });
+  const softwareUpdate = reactive({
+    busy: false, opening: false, error: '', result: null, notice: false,
+  });
 
-  async function checkSoftwareUpdate() {
-    if (!isDesktop || softwareUpdate.busy) return;
+  async function checkSoftwareUpdate({ automatic = false } = {}) {
+    if (!isDesktop || softwareUpdate.busy || softwareUpdate.opening) return;
     softwareUpdate.busy = true;
     softwareUpdate.error = '';
-    try { softwareUpdate.result = await desktopCall('update'); }
-    catch (error) { softwareUpdate.error = error.message; }
-    finally { softwareUpdate.busy = false; }
+    try {
+      softwareUpdate.result = await desktopCall('update');
+      if (automatic || !softwareUpdate.result.available) {
+        softwareUpdate.notice = automatic && softwareUpdate.result.available;
+      }
+    } catch (error) {
+      if (!automatic) softwareUpdate.error = error.message;
+    } finally {
+      softwareUpdate.busy = false;
+    }
   }
 
   async function openSoftwareRelease() {
-    try { await desktopCall('update/open', { tag: softwareUpdate.result.latest }); }
-    catch (error) { softwareUpdate.error = error.message; }
+    if (!softwareUpdate.result?.available || softwareUpdate.opening || softwareUpdate.busy) return;
+    softwareUpdate.opening = true;
+    softwareUpdate.error = '';
+    try {
+      await desktopCall('update/open', { tag: softwareUpdate.result.latest });
+      softwareUpdate.notice = false;
+    } catch (error) {
+      softwareUpdate.error = error.message;
+    } finally {
+      softwareUpdate.opening = false;
+    }
   }
+  onMounted(() => checkSoftwareUpdate({ automatic: true }));
   let noticeTimer;
 
   function holdDownloadNotice() {

@@ -1,6 +1,8 @@
 # 芯工坊串口工作台
 
-在 Windows 上进入本目录运行 `pnpm install --frozen-lockfile` 和 `.\build.ps1`，然后打开 `target\desktop\release\芯工坊.exe`。发布目录内的界面资源、WebView2 加载器和 Agent 工具随主程序一起使用。运行需要 Microsoft Edge WebView2。下载版可在 [GitHub Releases](https://github.com/2026-zw/jimi-studio-desktop/releases) 获取，解压到非 C 盘目录后运行。应用设置中的「检查更新」会读取同一个仓库的正式版本，发现新版时可打开发布页下载安装包。
+在 Windows 上进入本目录运行 `pnpm install --frozen-lockfile` 和 `.\build.ps1`，然后打开 `target\desktop\release\芯工坊.exe`。运行需要 Microsoft Edge WebView2。[GitHub Releases](https://github.com/2026-zw/jimi-studio-desktop/releases) 提供 Windows 安装程序和便携 ZIP。选择非 C 盘的安装或解压目录。
+
+桌面端启动时从同一个仓库检查更新，发现新版会提醒并提供下载页。「设置 → 软件更新」也可手动检查。升级时先关闭旧版，再手动运行安装程序并选择原安装目录。安装完成后可选择启动新版。
 
 监控默认使用 115200 bps。断开设备后可以为该串口设置波特率，重连时应用会使用保存的设置。终端可发送文本或 HEX，指定行结束符，按上下方向键查看当前设备的指令历史。切换端口后可以连接第二台，已有会话继续采集。「对照设备」可并排查看两台设备。点击断开只释放当前端口。
 
@@ -46,4 +48,4 @@ Agent 可使用同次构建生成的 `jimi-serial-logs.exe` 查看会话和读�
 
 续读时将 `session_id` 和最后一个 `seq` 一起保存。不同会话的序号各自从 1 开始。`--after` 不包含已读的那一条，`--follow` 留在当前文件，按 Ctrl+C 结束。旧版没有会话元数据的日志仍可通过文件路径读取。
 
-维护者可在构建成功后运行 `.\package.ps1` 生成版本化 Windows ZIP 和 SHA-256 文件。打包只收集程序、界面和必需资源。
+维护者可在构建成功后运行 `.\package.ps1` 生成版本化 Windows ZIP 和 SHA-256 文件。在有 NSIS 的 Windows 环境传入 `-MakeNsis makensis` 可同时生成安装包和校验文件。打包只收集程序、界面和必需资源。

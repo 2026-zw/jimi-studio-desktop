@@ -1,4 +1,7 @@
-param([string]$TargetDirectory = (Join-Path $PSScriptRoot 'target/desktop'))
+param(
+    [string]$TargetDirectory = (Join-Path $PSScriptRoot 'target/desktop'),
+    [string]$MakeNsis
+)
 
 $ErrorActionPreference = 'Stop'
 $release = Join-Path ([System.IO.Path]::GetFullPath($TargetDirectory)) 'release'
@@ -14,6 +17,14 @@ $files += @((Join-Path $PSScriptRoot 'README.md'), (Join-Path $PSScriptRoot 'LIC
 foreach ($path in $files) { if (!(Test-Path -LiteralPath $path)) { throw "构建产物缺失：$path" } }
 $archive = Join-Path $output "JimiStudio-v$version-Windows.zip"
 Compress-Archive -LiteralPath $files -DestinationPath $archive -Force
-$hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-$hash + '  ' + (Split-Path -Leaf $archive) | Set-Content -LiteralPath ($archive + '.sha256') -Encoding ascii
-Get-Item -LiteralPath $archive, ($archive + '.sha256')
+$artifacts = @($archive)
+if ($MakeNsis) {
+    & $MakeNsis /INPUTCHARSET UTF8 "/DVERSION=$version" "/DBUILD_DIR=$release" "/DOUTPUT_DIR=$output" (Join-Path $PSScriptRoot 'installer/JimiStudio.nsi')
+    if ($LASTEXITCODE -ne 0) { throw 'Windows 安装程序构建失败' }
+    $artifacts += Join-Path $output "JimiStudio-v$version-Windows-Setup.exe"
+}
+foreach ($artifact in $artifacts) {
+    $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hash + '  ' + (Split-Path -Leaf $artifact) | Set-Content -LiteralPath ($artifact + '.sha256') -Encoding ascii
+    Get-Item -LiteralPath $artifact, ($artifact + '.sha256')
+}

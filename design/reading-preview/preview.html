@@ -485,18 +485,18 @@
       <section class="settings-section settings-update">
         <div class="settings-update-copy">
           <h2>软件更新</h2>
-          <p>从 GitHub Releases 检查芯工坊桌面版更新。</p>
+          <p>启动时自动检查更新，发现新版后可打开发布页下载。</p>
           <div class="settings-feedback" role="status">
             <p v-if="softwareUpdate.error" class="settings-update-error">{{ softwareUpdate.error }}</p>
             <p v-else-if="softwareUpdate.result">当前版本 {{ softwareUpdate.result.current }}。{{ softwareUpdate.result.available ? '可下载 ' + softwareUpdate.result.latest : softwareUpdate.result.unpublished ? '仓库暂无正式发布。' : '当前已是最新正式版。' }}</p>
           </div>
         </div>
         <div class="row-actions">
-          <button type="button" :class="softwareUpdate.result?.available ? 'settings-action' : 'share-action'" :disabled="!isDesktop || softwareUpdate.busy" :aria-busy="softwareUpdate.busy" @click="checkSoftwareUpdate">
+          <button type="button" :class="softwareUpdate.result?.available ? 'settings-action' : 'share-action'" :disabled="!isDesktop || softwareUpdate.busy || softwareUpdate.opening" :aria-busy="softwareUpdate.busy" @click="checkSoftwareUpdate()">
             <StudioIcon name="reset" :class="{ 'update-spinner': softwareUpdate.busy }" />
             {{ softwareUpdate.busy ? '检查中…' : '检查更新' }}
           </button>
-          <button v-if="softwareUpdate.result?.available" type="button" class="share-action" @click="openSoftwareRelease">
+          <button v-if="softwareUpdate.result?.available" type="button" class="share-action" :disabled="softwareUpdate.busy || softwareUpdate.opening" @click="openSoftwareRelease">
             <StudioIcon name="export" />打开新版下载
           </button>
         </div>
@@ -585,17 +585,30 @@
     </main>
       </div>
     </div>
-    <Transition name="download-toast">
-      <aside v-if="download.path || download.error" class="download-toast" :role="download.error ? 'alert' : 'status'" @pointerenter="holdDownloadNotice" @pointerleave="scheduleDownloadNotice" @focusin="holdDownloadNotice" @focusout="scheduleDownloadNotice">
-        <div class="download-toast-title">
-          <StudioIcon :name="download.error ? 'export' : 'check'" :size="16" />
-          <strong>{{ download.error ? '下载失败' : '已保存' }}</strong>
-          <button class="text-action" aria-label="关闭下载通知" @click="dismissDownloadNotice"><StudioIcon name="close" :size="16" /></button>
-        </div>
-        <p v-if="download.error">{{ download.error }}</p>
-        <template v-else><p><code>{{ download.path }}</code></p><button class="text-action" @click="directoryAction('downloads','open')"><StudioIcon name="folder" />打开下载目录</button></template>
-      </aside>
-    </Transition>
+    <div class="toast-stack">
+      <Transition name="studio-toast">
+        <aside v-if="softwareUpdate.notice" class="studio-toast" aria-label="软件更新提醒">
+          <div class="studio-toast-title">
+            <StudioIcon name="reset" :size="16" />
+            <strong role="status">发现新版本 {{ softwareUpdate.result.latest }}</strong>
+            <button class="text-action" type="button" aria-label="关闭更新提醒" @click="softwareUpdate.notice = false"><StudioIcon name="close" :size="16" /></button>
+          </div>
+          <p v-if="softwareUpdate.error" class="settings-update-error" role="alert">{{ softwareUpdate.error }}</p>
+          <button class="share-action" type="button" :disabled="softwareUpdate.busy || softwareUpdate.opening" @click="openSoftwareRelease"><StudioIcon name="agent" />打开下载页</button>
+        </aside>
+      </Transition>
+      <Transition name="studio-toast">
+        <aside v-if="download.path || download.error" class="studio-toast download-toast" :role="download.error ? 'alert' : 'status'" @pointerenter="holdDownloadNotice" @pointerleave="scheduleDownloadNotice" @focusin="holdDownloadNotice" @focusout="scheduleDownloadNotice">
+          <div class="studio-toast-title">
+            <StudioIcon :name="download.error ? 'export' : 'check'" :size="16" />
+            <strong>{{ download.error ? '下载失败' : '已保存' }}</strong>
+            <button class="text-action" aria-label="关闭下载通知" @click="dismissDownloadNotice"><StudioIcon name="close" :size="16" /></button>
+          </div>
+          <p v-if="download.error">{{ download.error }}</p>
+          <template v-else><p><code>{{ download.path }}</code></p><button class="text-action" @click="directoryAction('downloads','open')"><StudioIcon name="folder" />打开下载目录</button></template>
+        </aside>
+      </Transition>
+    </div>
     <DialogRoot :open="drawer !== ''" @update:open="closeDrawer">
       <DialogPortal>
         <DialogOverlay class="overlay" />

@@ -15,7 +15,7 @@ export function useFlashPreview(appendLine, onDone) {
   const flashImage = computed(() => (
     flash.source === 'library' ? (cloudImages.value ?? catalog).find((item) => item.id === flash.firmwareId)
       : flash.segments.length ? { name: flash.segments.length === 1 ? flash.segments[0].name : flash.segments.length + ' 个 BIN 分段' }
-        : flash.localFile ? { name: flash.localFile, note: '按 ZIP 清单写入' } : undefined
+        : flash.localFile ? { name: flash.localFile, note: '按 jimi-manifest.json 中的地址写入' } : undefined
   ));
   const flashBusy = computed(() => ['writing', 'verify', 'restore'].includes(flash.step));
 

@@ -344,7 +344,9 @@ h1,h2,p { margin:0 }
 .docs-search input { min-width:0; padding:4px 0; font-size:11px }
 .docs-grid { display:grid; align-items:start; grid-template-columns:minmax(190px,23%) minmax(0,1fr); gap:22px; margin-top:16px }
 .docs-empty { display:grid; place-items:center; gap:9px; margin-top:28px; padding:24px 15px; text-align:center; color:var(--muted) }
-.skill-download { padding-inline:13px; background:var(--surface); color:var(--ink) }
+.docs-view .settings-action { background:var(--surface) }
+.agent-guide-fallback { display:grid; gap:5px; margin-bottom:12px; color:var(--muted); font-size:var(--text-ui) }
+.agent-guide-fallback textarea { width:100%; }
 .docs-index { padding:3px 0 }
 .docs-index h2 { margin:7px 6px 3px; font-size:10px; color:var(--muted); font-weight:600 }
 .api-picker { display:flex; gap:8px; align-items:center; width:100%; min-height:39px; text-align:left; padding:5px 8px; border-radius:7px; font-size:var(--text-ui) }
@@ -367,11 +369,19 @@ h1,h2,p { margin:0 }
 .settings-view { width:min(100%,940px) }
 .settings-section { margin-top:16px; padding:15px; border-radius:10px; background:var(--surface) }
 .settings-section h2 { font-size:16px }
-.settings-section > p { margin-top:4px; color:var(--muted); font-size:var(--text-ui) }
+.settings-section > p,.settings-update-copy > p { margin-top:4px; color:var(--muted); font-size:var(--text-ui) }
+.settings-update { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:12px 16px }
+.settings-update .row-actions { flex-wrap:wrap; justify-content:flex-end }
+.settings-update .settings-feedback p { margin-top:6px }
+.settings-update-error { color:#9a2c36 }
+.settings-action { display:inline-flex; align-items:center; justify-content:center; gap:8px; min-height:var(--control-height); padding:4px 14px; border-radius:8px; background:var(--paper); color:var(--ink); font-size:var(--text-ui); font-weight:640; white-space:nowrap }
+.settings-action:not(:disabled):is(:hover,:focus-visible) { background:var(--selection) }
+@media(prefers-reduced-motion:no-preference) {
+  .update-spinner { animation:update-spin 1s linear infinite }
+  @keyframes update-spin { to { transform:rotate(1turn) } }
+}
 .settings-directory { display:flex; flex-wrap:wrap; gap:7px; align-items:center; margin-top:10px }
 .settings-directory input { flex:1 1 230px; min-width:0; min-height:var(--control-height); background:var(--paper); font:13px var(--mono) }
-.settings-directory button,.cleanup-options button { background:var(--paper); color:var(--ink) }
-.settings-directory .share-action { background:var(--strong); color:white }
 .cleanup-options { display:flex; flex-wrap:wrap; align-items:center; gap:7px; margin-top:10px }
 .cleanup-options label { display:flex; align-items:center; gap:7px; font-size:var(--text-ui) }
 .cleanup-options input { width:75px; background:var(--paper) }
@@ -403,6 +413,8 @@ h1,h2,p { margin:0 }
   .reading-columns.paired { grid-template-columns:1fr; grid-template-rows:1fr 1fr; row-gap:4px }
   .raw-line { grid-template-columns:5ch 12ch minmax(0,1fr); gap:4px; font-size:13px }
   .utility { padding:14px 13px 20px }
+  .settings-update { grid-template-columns:minmax(0,1fr) }
+  .settings-update .row-actions { justify-content:flex-start }
   .flash-layout { grid-template-columns:minmax(0,1fr) }
   .http-grid,.docs-grid { grid-template-columns:1fr }
   .docs-index { max-height:190px; overflow:auto }

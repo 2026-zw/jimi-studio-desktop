@@ -13,7 +13,6 @@ use crate::window::wide;
 const SERVICE: &str = "iot.studio.jimitu.top";
 const REMOTE: &str = "https://iot.studio.jimitu.top";
 const LIMIT: usize = 64 * 1024 * 1024;
-pub const SKILL_PATH: &str = "/skills/jimi-studio.zip";
 
 pub(crate) struct Internet(pub(crate) *mut c_void);
 
@@ -71,8 +70,7 @@ fn send_api(
         .path_and_query()
         .ok_or_else(|| io::Error::other("无效接口路径"))?;
     let path = target.path();
-    let allowed = is_api(path) || (path == SKILL_PATH && request.method() == "GET");
-    if !allowed
+    if !is_api(path)
         || path.contains('\\')
         || path.split('/').any(|segment| {
             segment == ".."

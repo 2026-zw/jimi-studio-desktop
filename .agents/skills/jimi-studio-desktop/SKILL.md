@@ -1,0 +1,26 @@
+---
+name: jimi-studio-desktop
+description: Assist with Jimi Studio Desktop on Windows. Use when asked to read or compare local serial logs, import local ESP32 firmware, flash an authorized device, resume monitoring, or prepare cURL requests for Studio's API tester.
+---
+
+# 芯工坊桌面端
+
+根据用户给出的任务选择串口日志、烧录或接口测试流程。阅读此说明本身不代表用户已授权上传、烧录、复位或发送串口命令。
+
+## 查看串口日志
+
+- 优先使用用户从监控页「给 Agent 看」复制的会话路径。若已接入本机 MCP，可用 `logs_position` 按串口获取路径与最新序号。
+- 使用随应用发布的 `jimi-serial-logs.exe`，传入确切的 `serial.jsonl` 路径和 `--tail 60`。后续对同一文件使用 `--after <最后序号>`。设备拔插或切换会话后先确认新路径，序号只在会话内有效。
+- 用日志序号和采集时间标注异常。保留相邻日志和多行续行的上下文。日志采集由桌面端负责，Agent 读取本地文件即可。
+
+## 导入固件、烧录与恢复监控
+
+- 本机 MCP 使用随应用发布的 `jimi-studio-agent.exe`。如果用户要求接入且尚未注册，可按[项目说明](../../../README.md)登记可执行文件的实际路径。运行时保持桌面端打开。
+- 用 `devices_list` 核对用户指定的 COM 口与 Base MAC，再用 `firmware_import` 暂存用户选定的 BIN 或 ZIP。导入在本机完成。
+- 得到用户明确的烧录指令后，由用户在监控页「给 Agent 看」授权目标。用 `flash_start` 提交同一 COM 口、Base MAC 和暂存返回的镜像 ID。单 BIN 的写入地址来自固件构建产物。多段 ZIP 的根目录必须有 `jimi-manifest.json`，其中 `parts` 列出每个 BIN 的 `file` 和 `offset`。
+- 用 `flash_status` 查询写入校验与监控恢复结果。身份不符时停止。写入已校验但监控恢复失败时，报告两者的状态，可从桌面端单独恢复监控。之后用 `logs_position` 定位新会话。
+
+## 接口测试
+
+- 根据桌面端「API 文档」准备可直接粘贴到「接口测试」的一条 cURL，标明所需参数和文件。用户提供的本机文件由其在请求编辑器中选择。
+- 云端固件库写操作需要用户明确指定目标和操作。串口监控、日志分析、MCP 暂存和本机烧录流程使用本机数据。

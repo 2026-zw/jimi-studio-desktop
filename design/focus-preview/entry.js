@@ -104,6 +104,11 @@ const pages = [
   { id: 'settings', title: '设置' },
 ];
 
+const agentGuide = [
+  '请读取下面的芯工坊桌面端 Skill，再按我接下来给出的任务协助。',
+  'https://github.com/2026-zw/jimi-studio-desktop/blob/main/.agents/skills/jimi-studio-desktop/SKILL.md',
+].join('\n');
+
 function setup() {
   const devices = ref((isDesktop ? [] : demoDevices).map((device) => ({
     ...device, lines: [...device.lines], resetting: false, search: '', searchOpen: false, follow: true, flashing: false,
@@ -141,6 +146,7 @@ function setup() {
   const drawer = ref('');
   const question = ref('');
   const copyStatus = ref('');
+  const agentGuideCopy = ref('');
   const pathDevice = ref('COM12');
   const toolSearch = ref('');
   const demoNotice = ref('');
@@ -440,7 +446,7 @@ function setup() {
     }
     if (selected.some((file) => /\.zip$/i.test(file.name))) {
       if (selected.length > 1 || state.segments.length) {
-        state.warning = 'ZIP 按内置清单烧录，请先清除已选的 BIN。';
+        state.warning = 'ZIP 只能单独使用，请先移除已选的 BIN。';
         return;
       }
       localImage.value = selected[0];
@@ -683,6 +689,16 @@ function setup() {
     }
   }
 
+  async function copyAgentGuide() {
+    agentGuideCopy.value = await copyText(agentGuide) ? 'copied' : 'manual';
+    if (agentGuideCopy.value === 'manual') {
+      await nextTick();
+      const field = document.getElementById('agent-guide');
+      field?.focus();
+      field?.select();
+    }
+  }
+
   async function copyLogs(device) {
     feedback.value = await copyText(logText(filteredLines(device)))
       ? '已复制 ' + device.id + ' 的可见日志' : '复制未完成，可直接选择日志文本复制';
@@ -718,7 +734,7 @@ function setup() {
     copyStatus, toolSearch, demoNotice, flashDevice, curl, selected, compareDevice, shownDevices,
     pinnedDevices, currentPage, onlineCount, drawerPath, agentPrompt, drawerTitle, drawerDescription, searchedTools,
     selectPage, selectDevice, toggleCompare, closeDrawer, pickFromDrawer, toggleSearch, filteredLines, visibleReadingLines, onLogScroll, toggleLogFollow, unseenLogs, clearDisplayLogs, openFlash, chooseFlashPort,
-    openAgent, copyAgent, copyLogs, copySelectedLogs, openPath, copyPath, demonstrate, resetDevice, exportLogs, connectionState, connectSelected, connectionHelp,
+    openAgent, copyAgent, copyAgentGuide, agentGuide, agentGuideCopy, copyLogs, copySelectedLogs, openPath, copyPath, demonstrate, resetDevice, exportLogs, connectionState, connectSelected, connectionHelp,
     ...flashFlow,
     ...tools,
     ...settings,

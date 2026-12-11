@@ -27,7 +27,10 @@ def collect_parts(image, directory, start):
         return [(offset(start), image, image.stat().st_size)]
     parts = []
     with zipfile.ZipFile(image) as archive:
-        manifest = archive.getinfo("jimi-manifest.json")
+        try:
+            manifest = archive.getinfo("jimi-manifest.json")
+        except KeyError:
+            raise ValueError("ZIP 根目录缺少 jimi-manifest.json。可解压后逐个添加 BIN 并填写地址。") from None
         if manifest.file_size > 1024 * 1024:
             raise ValueError("固件清单过大")
         entries = json.loads(archive.read(manifest))

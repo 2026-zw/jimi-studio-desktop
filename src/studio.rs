@@ -127,7 +127,7 @@ impl Studio {
                 "jimidesktop".into(),
                 move |_, request, responder| {
                     let route = request.uri().path();
-                    if studio_http::is_api(route) || route == studio_http::SKILL_PATH {
+                    if studio_http::is_api(route) {
                         std::thread::spawn(move || responder.respond(studio_http::api(request)));
                     } else if route == "/desktop/http-request" && request.method() == "POST" {
                         std::thread::spawn(move || {

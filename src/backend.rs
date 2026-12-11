@@ -158,10 +158,8 @@ struct CleanupRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum DownloadRequest {
-    Skill,
-    Firmware { id: String },
+struct DownloadRequest {
+    id: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -499,28 +497,19 @@ impl Backend {
 
     fn save_download(&self, request: DownloadRequest) -> io::Result<Value> {
         let directory = self.downloads.lock().unwrap().clone();
-        let path = match request {
-            DownloadRequest::Skill => maintenance::save_artifact(
-                &directory,
-                "jimi-studio.zip",
-                studio_http::SKILL_PATH,
-                None,
-            )?,
-            DownloadRequest::Firmware { id } => {
-                let metadata: Value = serde_json::from_slice(&Self::download(&id, "")?)?;
-                let filename = maintenance::firmware_filename(
-                    metadata["name"].as_str().unwrap_or(""),
-                    metadata["originalName"].as_str().unwrap_or(""),
-                    &id,
-                );
-                maintenance::save_artifact(
-                    &directory,
-                    &filename,
-                    &format!("/studio/api/firmwares/{id}/download"),
-                    metadata["size"].as_u64().filter(|size| *size > 0),
-                )?
-            }
-        };
+        let id = request.id;
+        let metadata: Value = serde_json::from_slice(&Self::download(&id, "")?)?;
+        let filename = maintenance::firmware_filename(
+            metadata["name"].as_str().unwrap_or(""),
+            metadata["originalName"].as_str().unwrap_or(""),
+            &id,
+        );
+        let path = maintenance::save_artifact(
+            &directory,
+            &filename,
+            &format!("/studio/api/firmwares/{id}/download"),
+            metadata["size"].as_u64().filter(|size| *size > 0),
+        )?;
         Ok(json!({ "path": path }))
     }
 

@@ -182,11 +182,11 @@
               </nav>
             </template>
             <div v-else class="segment-editor" @dragover.prevent @drop.prevent="addLocalFiles($event.dataTransfer.files)">
-              <p v-if="!flash.segments.length && !flash.localFile">拖入文件或点击选择。BIN 可添加多段，ZIP 按包内清单写入。</p>
+              <p v-if="!flash.segments.length && !flash.localFile">可以添加多个 BIN，逐段填写写入地址。ZIP 根目录需要有 <code>jimi-manifest.json</code>，记录每个 BIN 的文件名和写入地址。</p>
               <div v-if="flash.localFile" class="segment-row zip-row">
                 <StudioIcon name="firmware" :size="16" />
                 <strong :title="flash.localFile">{{ flash.localFile }}</strong>
-                <small>ZIP 清单</small>
+                <small>jimi-manifest.json</small>
                 <button class="text-action" aria-label="移除 ZIP" @click="clearLocalFiles"><StudioIcon name="close" /></button>
               </div>
               <div v-for="(part, index) in flash.segments" :key="part.key" class="segment-row">
@@ -331,7 +331,7 @@
             <p v-if="row.remark?.trim()" class="firmware-remark">{{ row.remark.trim() }}</p>
           </div>
           <div class="row-actions">
-            <button v-if="isDesktop && fwLive" class="text-action" :disabled="download.busy" @click="downloadArtifact('firmware',row.id)"><StudioIcon name="export" />{{ download.busy && download.id === row.id ? '保存中…' : '下载' }}</button>
+            <button v-if="isDesktop && fwLive" class="text-action" :disabled="download.busy" @click="downloadFirmware(row.id)"><StudioIcon name="export" />{{ download.busy && download.id === row.id ? '保存中…' : '下载' }}</button>
             <a v-else-if="fwLive" class="text-action firmware-download" :href="row.downloadUrl" target="_blank" rel="noopener"><StudioIcon name="export" />下载</a>
             <template v-if="fwView === 'library'">
               <button v-if="isDesktop || !fwLive" class="text-action" :disabled="fwBusy || !fwLive && (!selected.online || row.id.startsWith('preview-'))" @click="openFlash(selected,row)">烧录</button>
@@ -482,24 +482,33 @@
     <main v-else-if="page === 'settings'" class="utility settings-view">
       <div class="tool-heading"><div><h1>设置</h1><p>管理本机日志和下载文件。</p></div></div>
       <p v-if="!isDesktop" class="empty">目录设置和清理在桌面应用中可用。</p>
-      <section class="settings-section">
-        <h2>软件更新</h2>
-        <p>从 GitHub Releases 检查芯工坊桌面版更新。</p>
-        <div class="row-actions">
-          <button class="text-action" :disabled="!isDesktop || softwareUpdate.busy" @click="checkSoftwareUpdate">{{ softwareUpdate.busy ? '检查中…' : '检查更新' }}</button>
-          <button v-if="softwareUpdate.result?.available" class="share-action" @click="openSoftwareRelease">打开新版下载</button>
+      <section class="settings-section settings-update">
+        <div class="settings-update-copy">
+          <h2>软件更新</h2>
+          <p>从 GitHub Releases 检查芯工坊桌面版更新。</p>
+          <div class="settings-feedback" role="status">
+            <p v-if="softwareUpdate.error" class="settings-update-error">{{ softwareUpdate.error }}</p>
+            <p v-else-if="softwareUpdate.result">当前版本 {{ softwareUpdate.result.current }}。{{ softwareUpdate.result.available ? '可下载 ' + softwareUpdate.result.latest : softwareUpdate.result.unpublished ? '仓库暂无正式发布。' : '当前已是最新正式版。' }}</p>
+          </div>
         </div>
-        <p v-if="softwareUpdate.error" class="settings-feedback" role="status">{{ softwareUpdate.error }}</p>
-        <p v-else-if="softwareUpdate.result" class="settings-feedback" role="status">当前版本 {{ softwareUpdate.result.current }}。{{ softwareUpdate.result.available ? '可下载 ' + softwareUpdate.result.latest : softwareUpdate.result.unpublished ? '仓库暂无正式发布。' : '当前已是最新正式版。' }}</p>
+        <div class="row-actions">
+          <button type="button" :class="softwareUpdate.result?.available ? 'settings-action' : 'share-action'" :disabled="!isDesktop || softwareUpdate.busy" :aria-busy="softwareUpdate.busy" @click="checkSoftwareUpdate">
+            <StudioIcon name="reset" :class="{ 'update-spinner': softwareUpdate.busy }" />
+            {{ softwareUpdate.busy ? '检查中…' : '检查更新' }}
+          </button>
+          <button v-if="softwareUpdate.result?.available" type="button" class="share-action" @click="openSoftwareRelease">
+            <StudioIcon name="export" />打开新版下载
+          </button>
+        </div>
       </section>
       <p v-if="settingsLoadError" class="utility-notice" role="alert">{{ settingsLoadError }} <button class="text-action" @click="loadSettings">重试</button></p>
       <section v-for="kind in ['logs','downloads']" :key="kind" class="settings-section">
         <h2>{{ kind === 'logs' ? '日志保存位置' : '下载位置' }}</h2>
-        <p>{{ kind === 'logs' ? '日志自动写入此目录。更改位置后，新会话使用新目录。' : '固件和 Agent 技能包都保存到此目录。' }}</p>
+        <p>{{ kind === 'logs' ? '日志自动写入此目录。更改位置后，新会话使用新目录。' : '从固件库下载的文件会保存到此目录。' }}</p>
         <form class="settings-directory" @submit.prevent="directoryAction(kind,'save')">
           <input v-model="settingsPaths[kind].path" :aria-label="kind === 'logs' ? '日志保存目录' : '下载保存目录'" placeholder="选择非 C 盘的文件夹" :disabled="!isDesktop || settingsLoading || settingsPaths[kind].busy">
-          <button class="text-action" type="button" :disabled="!isDesktop || settingsLoading || settingsPaths[kind].busy" @click="directoryAction(kind,'choose')">选择文件夹</button>
-          <button class="text-action" type="button" :disabled="!isDesktop || !settingsPaths[kind].saved || settingsPaths[kind].busy" @click="directoryAction(kind,'open')"><StudioIcon name="folder" />打开</button>
+          <button class="settings-action" type="button" :disabled="!isDesktop || settingsLoading || settingsPaths[kind].busy" @click="directoryAction(kind,'choose')">选择文件夹</button>
+          <button class="settings-action" type="button" :disabled="!isDesktop || !settingsPaths[kind].saved || settingsPaths[kind].busy" @click="directoryAction(kind,'open')"><StudioIcon name="folder" />打开</button>
           <button class="share-action" type="submit" :disabled="!isDesktop || settingsPaths[kind].busy || !settingsPaths[kind].path.trim() || settingsPaths[kind].path.trim() === settingsPaths[kind].saved">保存</button>
         </form>
         <p v-if="settingsPaths[kind].error || settingsPaths[kind].message" class="settings-feedback" role="status">{{ settingsPaths[kind].error || settingsPaths[kind].message }}</p>
@@ -509,7 +518,7 @@
         <p>按最后写入时间检查当前日志目录。正在采集的会话会跳过。</p>
         <form class="cleanup-options" @submit.prevent="inspectCleanup">
           <label>保留最近<input v-model.number="retentionDays" type="number" min="1" max="3650" required aria-label="保留天数" :disabled="!isDesktop || cleanupBusy">天</label>
-          <button class="text-action" type="submit" :disabled="!isDesktop || cleanupBusy || settingsLoading || !settingsPaths.logs.saved || settingsPaths.logs.path.trim() !== settingsPaths.logs.saved">{{ cleanupBusy ? '处理中…' : '检查可清理日志' }}</button>
+          <button class="settings-action" type="submit" :disabled="!isDesktop || cleanupBusy || settingsLoading || !settingsPaths.logs.saved || settingsPaths.logs.path.trim() !== settingsPaths.logs.saved">{{ cleanupBusy ? '处理中…' : '检查可清理日志' }}</button>
         </form>
         <p v-if="cleanupMessage" class="settings-feedback" role="status">{{ cleanupMessage }}</p>
         <ul v-if="cleanupFailures.length" class="cleanup-errors"><li v-for="failure in cleanupFailures" :key="failure.name">{{ failure.name }} · {{ failure.error }}</li></ul>
@@ -530,9 +539,10 @@
     <main v-else class="utility docs-view">
       <div class="tool-heading">
         <div><h1>API 文档</h1><p>查阅请求参数和响应示例，也可把接口填入请求编辑器。</p></div>
-        <button v-if="isDesktop" class="text-action skill-download" :disabled="download.busy" @click="downloadArtifact('skill')"><StudioIcon name="export" :size="17" />{{ download.busy && download.kind === 'skill' ? '保存中…' : '下载 Agent 技能包' }}</button>
-        <a v-else class="text-action skill-download" href="https://iot.studio.jimitu.top/skills/jimi-studio.zip" download><StudioIcon name="export" :size="17" />下载 Agent 技能包</a>
+        <button type="button" class="settings-action" @click="copyAgentGuide"><StudioIcon :name="agentGuideCopy === 'copied' ? 'check' : 'copy'" :size="16" />{{ agentGuideCopy === 'copied' ? '已复制给 Agent' : '复制给 Agent' }}</button>
       </div>
+      <span class="sr-only" role="status">{{ agentGuideCopy === 'copied' ? '已复制，可以粘贴到 Agent 对话。' : '' }}</span>
+      <label v-if="agentGuideCopy === 'manual'" class="agent-guide-fallback">选中文字后按 Ctrl+C，再粘贴给 Agent。<textarea id="agent-guide" :value="agentGuide" rows="3" readonly></textarea></label>
       <div class="docs-toolbar">
         <nav class="docs-categories" aria-label="接口分类">
           <button v-for="category in apiCategories" :key="category" class="text-action" :aria-pressed="apiCategory === category && !apiSearch.trim()" @click="chooseApiCategory(category)">{{ category }}</button>

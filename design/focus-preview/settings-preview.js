@@ -13,7 +13,7 @@ export function useDesktopSettings() {
   const cleanupBusy = ref(false);
   const cleanupMessage = ref('');
   const cleanupFailures = ref([]);
-  const download = reactive({ kind: '', id: '', busy: false, path: '', error: '' });
+  const download = reactive({ id: '', busy: false, path: '', error: '' });
   const softwareUpdate = reactive({ busy: false, error: '', result: null });
 
   async function checkSoftwareUpdate() {
@@ -128,12 +128,12 @@ export function useDesktopSettings() {
     }
   }
 
-  async function downloadArtifact(kind, id = '') {
+  async function downloadFirmware(id) {
     if (!isDesktop || download.busy) return;
     dismissDownloadNotice();
-    Object.assign(download, { kind, id, busy: true, path: '', error: '' });
+    Object.assign(download, { id, busy: true, path: '', error: '' });
     try {
-      download.path = (await desktopCall('download', { kind, id })).path;
+      download.path = (await desktopCall('download', { id })).path;
     } catch (error) {
       download.error = error.message;
     } finally {
@@ -143,6 +143,6 @@ export function useDesktopSettings() {
   }
 
   return { settingsPaths: paths, settingsLoading: loading, settingsLoadError: loadError, loadSettings, directoryAction,
-    retentionDays, cleanupPlan, cleanupBusy, cleanupMessage, cleanupFailures, inspectCleanup, applyCleanup, download, downloadArtifact,
+    retentionDays, cleanupPlan, cleanupBusy, cleanupMessage, cleanupFailures, inspectCleanup, applyCleanup, download, downloadFirmware,
     holdDownloadNotice, scheduleDownloadNotice, dismissDownloadNotice, softwareUpdate, checkSoftwareUpdate, openSoftwareRelease };
 }

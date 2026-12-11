@@ -334,15 +334,20 @@ pub fn run(payload: Vec<u8>) -> Response<Vec<u8>> {
         .unwrap()
 }
 
-pub(crate) fn github_release(repo: &str) -> io::Result<(u16, String)> {
+pub(crate) fn github_release(repo: &str) -> io::Result<(u16, Option<String>)> {
     let response = send(
         HttpRequest {
-            method: "GET".into(),
-            url: format!("https://api.github.com/repos/{repo}/releases/latest"),
-            headers: vec![("Accept".into(), "application/vnd.github+json".into())],
+            method: "HEAD".into(),
+            url: format!("https://github.com/{repo}/releases/latest"),
+            headers: vec![],
             follow_redirects: false,
         },
         &[],
     )?;
-    Ok((response.status, response.body))
+    let location = response
+        .headers
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+        .map(|(_, value)| value);
+    Ok((response.status, location))
 }

@@ -1,0 +1,15 @@
+/target/
+/.jimi-serial/
+/node_modules/
+/design/studio-*-review.html
+/dist/
+*.bin
+*.ufw
+*.uf2
+*.jsonl
+*.log
+*.zip
+*.pem
+*.key
+.env
+.env.*

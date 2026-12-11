@@ -1,0 +1,19 @@
+param([string]$TargetDirectory = (Join-Path $PSScriptRoot 'target/desktop'))
+
+$ErrorActionPreference = 'Stop'
+$release = Join-Path ([System.IO.Path]::GetFullPath($TargetDirectory)) 'release'
+$output = Join-Path $PSScriptRoot 'dist'
+$null = New-Item -ItemType Directory -Path $output -Force
+$versionLine = Select-String -LiteralPath (Join-Path $PSScriptRoot 'Cargo.toml') -Pattern '^version = "([0-9]+\.[0-9]+\.[0-9]+)"$' | Select-Object -First 1
+if (!$versionLine) { throw 'Cargo.toml 中没有正式版本号' }
+$version = $versionLine.Matches[0].Groups[1].Value
+$files = @('芯工坊.exe', 'jimi-serial-logs.exe', 'jimi-studio-agent.exe', 'studio-ui') | ForEach-Object { Join-Path $release $_ }
+$loader = Join-Path $release 'WebView2Loader.dll'
+if (Test-Path -LiteralPath $loader) { $files += $loader }
+$files += @((Join-Path $PSScriptRoot 'README.md'), (Join-Path $PSScriptRoot 'LICENSE'))
+foreach ($path in $files) { if (!(Test-Path -LiteralPath $path)) { throw "构建产物缺失：$path" } }
+$archive = Join-Path $output "JimiStudio-v$version-Windows.zip"
+Compress-Archive -LiteralPath $files -DestinationPath $archive -Force
+$hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+$hash + '  ' + (Split-Path -Leaf $archive) | Set-Content -LiteralPath ($archive + '.sha256') -Encoding ascii
+Get-Item -LiteralPath $archive, ($archive + '.sha256')

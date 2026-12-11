@@ -1,0 +1,631 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>芯工坊 · 设备日志预览</title>
+  <style><!-- PREVIEW_CSS --></style>
+</head>
+<body>
+<div id="app"></div>
+<script type="text/x-template" id="workspace">
+  <div class="app">
+    <div class="workspace-shell">
+      <nav aria-label="工作台导航" class="shell-nav">
+        <button class="nav-destination" :aria-current="page === 'serial' ? 'page' : undefined"
+          :disabled="flashBusy" @click="selectPage('serial')"><StudioIcon name="devices" :size="19" /><span>监控</span></button>
+        <button class="nav-destination nav-flash" :aria-current="page === 'flash' ? 'page' : undefined"
+          :disabled="flashBusy" @click="openFlash(selected)"><StudioIcon name="flash" :size="18" /><span>烧录</span></button>
+        <button v-for="item in pages.filter((item) => !['serial','flash'].includes(item.id))" :key="item.id"
+          class="nav-destination" :class="{ 'settings-destination': item.id === 'settings' }" :aria-current="item.id === page ? 'page' : undefined"
+          :disabled="flashBusy" @click="selectPage(item.id)"><StudioIcon :name="item.id" :size="18" /><span>{{ item.id === 'http' ? '接口测试' : item.title }}</span></button>
+      </nav>
+      <div class="workspace-content">
+
+    <div v-if="page === 'serial'" class="monitor-workspace">
+      <header class="device-header">
+        <div class="device-context">
+          <div class="device-title">
+            <h1>
+              <button v-if="selected.id && (!isDesktop || selected.present)" class="device-select" @click="drawer = 'devices'" :aria-label="'切换设备，当前' + selected.name">{{ selected.name }}<StudioIcon name="chevron" :size="16" /></button>
+              <template v-else>{{ selected.id ? selected.name : '设备监控' }}</template>
+            </h1>
+          </div>
+          <p class="device-subtitle"><i class="status-dot" :class="{ offline: !selected.online, 'status-error': selected.status === 'failed' }"></i>{{ connectionState(selected) }}<template v-if="selected.id"><template v-if="selected.id !== selected.name"><span>·</span>{{ selected.id }}</template><span class="serial-rate">· {{ selected.baud }} bps</span></template></p>
+        </div>
+        <div class="device-actions">
+          <label v-if="isDesktop && selected.present && !selected.online && selected.status !== 'failed'" class="baud-control">波特率 <select aria-label="波特率" :value="deviceBaud(selected)" @change="changeBaud(selected,$event.target.value)"><option v-for="rate in baudRates" :key="rate" :value="rate">{{ rate }}</option></select></label>
+          <button v-if="isDesktop && selected.online" class="text-action" @click="serialAction('disconnect', selected)">断开</button>
+          <button v-else-if="isDesktop && selected.id && (selected.status !== 'failed' || selected.lines.length)" class="share-action" :disabled="selected.connectSubmitting || ['connecting','stopping'].includes(selected.status)" @click="connectSelected">{{ selected.connectSubmitting || selected.status === 'connecting' ? '正在连接…' : selected.status === 'stopping' ? '正在断开…' : selected.present ? (selected.status === 'failed' ? '重试 ' : '连接 ') + selected.id : '选择串口' }}</button>
+          <button v-if="selected.id" class="text-action" :disabled="devices.length < 2" :aria-pressed="compare" @click="toggleCompare"><StudioIcon name="compare" />{{ compare ? '结束对照' : '对照设备' }}</button>
+          <button v-if="selected.id" :class="isDesktop && !selected.online ? 'text-action' : 'share-action'" :disabled="isDesktop && !selected.file" @click="openAgent">给 Agent 看 <StudioIcon name="agent" /></button>
+        </div>
+      </header>
+
+      <main class="reading" aria-label="设备日志">
+        <div class="reading-toolbar">
+          <h2>原始日志</h2>
+          <div class="log-actions" v-if="!compareDevice && selected.id && (selected.status !== 'failed' || selected.lines.length)">
+            <button class="text-action follow-action" :aria-pressed="selected.follow" @click="toggleLogFollow(selected)">{{ selected.follow ? '跟随最新' : '回到最新' }}<small v-if="!selected.follow && unseenLogs(selected)">{{ unseenLogs(selected) }}</small></button>
+            <button class="text-action filter-action" :aria-expanded="selected.searchOpen" @click="toggleSearch(selected)"><StudioIcon name="filter" />筛选</button>
+            <button class="text-action" :disabled="!selected.lines.length" @click="copyLogs(selected)"><StudioIcon name="copy" />复制日志</button>
+            <button class="text-action" title="只清除当前显示，保留日志文件" :disabled="selected.clearingLogs || (isDesktop && !selected.session) || (!selected.lines.length && !unseenLogs(selected))" @click="clearDisplayLogs(selected)"><StudioIcon name="trash" />清除日志</button>
+            <button class="text-action" :disabled="!selected.online || selected.resetting || selected.resetSubmitting" @click="resetDevice(selected)"><StudioIcon name="reset" />{{ selected.resetting || selected.resetSubmitting ? '复位中' : '复位' }}</button>
+          </div>
+        </div>
+        <div v-if="feedback && lastFlash === selected.id" class="flash-notice" role="status">{{ feedback }} <button v-if="desktopJob?.report" class="text-action" @click="openFlashReports">打开烧录报告</button></div>
+
+        <div class="reading-columns" :class="{ paired: compareDevice }">
+          <div v-if="!shownDevices.length" class="monitor-start">
+            <StudioIcon name="devices" :size="26" />
+            <h2>连接设备后查看串口日志</h2>
+            <p>接入 USB 设备后选择串口开始监听。</p>
+            <button class="share-action" @click="drawer = 'devices'">选择串口</button>
+          </div>
+          <section v-for="item in shownDevices" :key="item.id" class="session" :aria-label="item.name + '日志'">
+            <header v-if="compareDevice" class="session-heading">
+              <div><strong>{{ item.name }}</strong><span>{{ [item.id === item.name ? '' : item.id, connectionState(item)].filter(Boolean).join(' · ') }}</span></div>
+              <div class="log-actions">
+                <button v-if="item.id !== selected.id" class="text-action" @click="drawer = 'compare'">换设备</button>
+                <button class="text-action follow-action" :aria-pressed="item.follow" @click="toggleLogFollow(item)">{{ item.follow ? '跟随最新' : '回到最新' }}<small v-if="!item.follow && unseenLogs(item)">{{ unseenLogs(item) }}</small></button>
+                <button class="text-action filter-action" :aria-label="'筛选 ' + item.name + '日志'" :aria-expanded="item.searchOpen" @click="toggleSearch(item)"><StudioIcon name="filter" />筛选</button>
+                <button class="text-action" :aria-label="'复制 ' + item.name + '日志'" :disabled="!item.lines.length" @click="copyLogs(item)"><StudioIcon name="copy" /></button>
+                <button class="text-action" :aria-label="'清除 ' + item.name + '日志显示'" title="只清除当前显示，保留日志文件" :disabled="item.clearingLogs || (isDesktop && !item.session) || (!item.lines.length && !unseenLogs(item))" @click="clearDisplayLogs(item)"><StudioIcon name="trash" /></button>
+                <button class="text-action" :aria-label="'打开 ' + item.name + ' 日志文件夹'" :disabled="isDesktop && !item.file" @click="openPath(item)"><StudioIcon name="folder" /></button>
+                <button class="text-action" :aria-label="'复位 ' + item.name" :disabled="!item.online || item.resetting || item.resetSubmitting" @click="resetDevice(item)"><StudioIcon name="reset" />{{ item.resetting || item.resetSubmitting ? '复位中' : '复位' }}</button>
+              </div>
+            </header>
+            <div v-if="item.searchOpen" class="search-strip">
+              <div class="log-find">
+                <StudioIcon name="search" />
+                <input :id="'log-filter-' + item.id" v-model="item.search" placeholder="查找时间、序号或关键词" :aria-label="item.name + '日志筛选'" @keydown.esc="toggleSearch(item)">
+                <span v-if="item.search.trim()" class="find-count" aria-live="polite">{{ visibleReadingLines(item).length }} 项</span>
+                <button class="text-action find-close" aria-label="关闭筛选" @click="toggleSearch(item)"><StudioIcon name="close" :size="16" /></button>
+              </div>
+            </div>
+            <div class="raw-log" :class="{ 'log-empty-view': !visibleReadingLines(item).length }" :data-port="item.id" tabindex="0" @scroll.passive="onLogScroll(item, $event)" @copy="copySelectedLogs">
+              <div class="raw-line" v-for="line in visibleReadingLines(item)" :key="line.seq" :data-level="line.level" :class="{ 'operation-line': line.tag === 'Flash' }">
+                <span>#{{ line.seq }}</span><time>{{ line.time }}</time><code><span class="log-prefix">{{ line.rawPrefix ?? `${line.level ? line.level + ' ' : ''}${line.tag ? line.tag + ': ' : ''}` }}</span><span class="log-message">{{ line.message }}</span></code>
+              </div>
+              <div v-if="item.status === 'failed'" class="connection-notice" role="status">
+                <strong>{{ item.openIssue === 'studio_busy' ? item.id + ' 被另一个窗口占用' : '无法连接 ' + item.id }}</strong>
+                <p>{{ connectionHelp(item) }}</p>
+                <div class="row-actions">
+                  <button v-if="item.present" class="share-action" :disabled="item.connectSubmitting" @click="serialAction('connect', item)">重试连接</button>
+                  <button class="text-action" @click="drawer = item.id === selected.id ? 'devices' : 'compare'">选择其他串口</button>
+                </div>
+                <details v-if="item.error"><summary>错误详情</summary><code>{{ item.error }}</code></details>
+              </div>
+              <p v-else-if="item.clearedAt && !item.lines.length" class="empty" role="status">{{ item.clearedAt }} 已清除显示。{{ item.online ? '等待新日志。' : '' }}</p>
+              <p v-else-if="!visibleReadingLines(item).length" class="empty">{{ item.search ? '没有符合筛选条件的日志。' : item.online ? '等待串口输出。' : item.connectSubmitting || item.status === 'connecting' ? '正在打开串口…' : '当前设备未连接。' }}</p>
+            </div>
+          </section>
+        </div>
+      </main>
+
+      <form v-if="isDesktop && selected.online && txDraft" class="serial-command" @submit.prevent="sendSerialCommand">
+        <select v-model="txDraft.format" aria-label="发送格式"><option value="text">文本</option><option value="hex">HEX</option></select>
+        <input v-model="txDraft.text" :placeholder="'发给 ' + selected.name" aria-label="串口指令" maxlength="4096" @keydown.up="previousSerialCommand" @keydown.down="previousSerialCommand">
+        <select v-model="txDraft.ending" aria-label="行结束符"><option value="none">无换行</option><option value="lf">LF</option><option value="cr">CR</option><option value="crlf">CRLF</option></select>
+        <button class="share-action" :disabled="txDraft.busy || !txDraft.text">{{ txDraft.busy ? '发送中…' : '发送' }}</button>
+      </form>
+      <footer class="session-footer">
+        <span>{{ onlineCount }} 台设备正在监听</span>
+        <button class="text-action" :title="isDesktop ? (selected.file ? '打开本次会话文件夹' : '打开日志根目录') : ''" @click="openPath(selected)"><StudioIcon name="folder" :size="13" />日志位置</button>
+        <span class="feedback" role="status">{{ (lastFlash !== selected.id ? feedback : '') || shownDevices.map(device => device.resetMessage).filter(Boolean).join(' · ') }}</span>
+      </footer>
+    </div>
+
+    <main v-else-if="page === 'flash'" class="utility flash-view">
+      <div class="flash-intro">
+        <h1>烧录固件</h1>
+        <p>选择固件和目标设备。写入前自动核对 Base MAC，校验通过后返回监控。</p>
+      </div>
+      <div class="flash-target-bar">
+        <div class="flash-target-label">
+          <StudioIcon name="brand" :size="20" />
+          <div>
+            <span>目标设备</span>
+            <strong>{{ flash.target?.name || '尚未选择设备' }}</strong>
+            <small v-if="flash.target">{{ [flash.target.name !== flash.target.id ? flash.target.id : '', flash.target.chip, connectionState(flash.target)].filter(Boolean).join(' · ') }}</small>
+          </div>
+        </div>
+        <div v-if="flash.expectedMac" class="flash-target-mac"><span>Base MAC</span><code>{{ flash.expectedMac }}</code></div>
+        <PopoverRoot v-if="!flashBusy" v-model:open="flashTargetOpen">
+          <PopoverTrigger class="text-action flash-change-target">{{ flash.target ? '更换设备' : '选择设备' }}<StudioIcon name="chevron" /></PopoverTrigger>
+          <PopoverPortal>
+            <PopoverContent class="firmware-filter-menu flash-target-menu" align="end" :side-offset="8" :collision-padding="12" :hide-when-detached="true" aria-label="选择目标设备">
+              <h2>目标设备</h2>
+              <RadioGroupRoot class="flash-options" aria-label="目标设备" :model-value="flash.target?.id ?? ''" @update:model-value="chooseFlashPort">
+                <RadioGroupItem v-for="device in devices" :key="device.id" :value="device.id" class="flash-option" :disabled="device.resetting || (isDesktop ? !device.present || !device.mac : !device.online)">
+                  <StudioIcon name="brand" :size="17" class="flash-option-icon" />
+                  <span class="flash-option-name"><strong>{{ device.name }}</strong><small>{{ device.chip || '未识别芯片' }}</small></span>
+                  <span class="flash-option-status">{{ device.online ? '监听中' : device.present ? device.mac ? '可烧录' : '未识别 MAC' : '已断开' }}</span>
+                  <span class="flash-option-check"><StudioIcon v-if="flash.target?.id === device.id" name="check" :size="16" /></span>
+                </RadioGroupItem>
+              </RadioGroupRoot>
+              <p v-if="!devices.length" class="empty">接入 USB 设备后，可在此选择。</p>
+            </PopoverContent>
+          </PopoverPortal>
+        </PopoverRoot>
+      </div>
+      <div class="flash-layout">
+        <div v-if="!flashBusy" class="flash-setup">
+          <section class="flash-section flash-source-section">
+            <div class="flash-section-heading">
+              <h2>选择固件</h2>
+              <RadioGroupRoot v-model="flash.source" class="flash-source" aria-label="固件来源" orientation="horizontal">
+                <RadioGroupItem value="library" class="text-action source-option" @click="flash.warning = ''">固件库</RadioGroupItem>
+                <RadioGroupItem value="local" class="text-action source-option" @click="flash.warning = ''">本地文件</RadioGroupItem>
+              </RadioGroupRoot>
+            </div>
+            <template v-if="flash.source === 'library'">
+              <input v-model="flashSearch" class="flash-search" aria-label="搜索烧录固件" placeholder="搜索固件名、产品或备注">
+              <RadioGroupRoot class="flash-options" aria-label="固件版本" v-model="flash.firmwareId">
+                <RadioGroupItem v-for="item in displayedFlashItems" :key="item.id" :value="item.id" class="flash-option firmware-option"
+                  :disabled="!!item.chip && !!flash.target?.chip && item.chip !== flash.target.chip" @click="flash.warning = ''">
+                  <StudioIcon name="firmware" :size="17" class="flash-option-icon" />
+                  <span class="flash-option-name">
+                    <strong>{{ item.name }}</strong>
+                    <small>{{ [item.note, item.updatedTime || item.date].filter(Boolean).join(' · ') }}</small>
+                    <span v-if="item.remark?.trim()" class="flash-option-remark">{{ item.remark }}</span>
+                  </span>
+                  <span v-if="item.chip && flash.target?.chip && item.chip !== flash.target.chip" class="flash-option-status">型号不符</span>
+                  <span class="flash-option-check"><StudioIcon v-if="flash.firmwareId === item.id" name="check" :size="16" /></span>
+                </RadioGroupItem>
+              </RadioGroupRoot>
+              <p v-if="!displayedFlashItems.length" class="empty">{{ fwLoading ? '正在读取固件…' : fwSyncError || '没有找到固件。' }}</p>
+              <nav v-if="flashPageCount > 1" class="catalog-pagination" aria-label="烧录固件分页">
+                <button class="text-action" :disabled="flashPage <= 1" @click="flashPage -= 1">上一页</button>
+                <span>第 {{ flashPage }} / {{ flashPageCount }} 页</span>
+                <button class="text-action" :disabled="flashPage >= flashPageCount" @click="flashPage += 1">下一页</button>
+              </nav>
+            </template>
+            <div v-else class="segment-editor" @dragover.prevent @drop.prevent="addLocalFiles($event.dataTransfer.files)">
+              <p v-if="!flash.segments.length && !flash.localFile">拖入文件或点击选择。BIN 可添加多段，ZIP 按包内清单写入。</p>
+              <div v-if="flash.localFile" class="segment-row zip-row">
+                <StudioIcon name="firmware" :size="16" />
+                <strong :title="flash.localFile">{{ flash.localFile }}</strong>
+                <small>ZIP 清单</small>
+                <button class="text-action" aria-label="移除 ZIP" @click="clearLocalFiles"><StudioIcon name="close" /></button>
+              </div>
+              <div v-for="(part, index) in flash.segments" :key="part.key" class="segment-row">
+                <StudioIcon name="firmware" :size="16" />
+                <strong :title="part.name">{{ part.name }}</strong>
+                <input v-model.trim="part.offset" placeholder="0x…" :aria-label="'第 ' + (index + 1) + ' 段写入地址'" @input="flash.warning = ''">
+                <button class="text-action" :aria-label="'移除 ' + part.name" @click="flash.segments.splice(index, 1); flash.warning = ''"><StudioIcon name="close" /></button>
+              </div>
+              <div class="segment-actions">
+                <button v-if="isDesktop" class="text-action segment-add" type="button" :disabled="pickingImage" @click="pickDesktopImage"><StudioIcon name="add" />{{ flash.segments.length ? '添加 BIN' : flash.localFile ? '更换文件' : '选择文件' }}</button>
+                <label v-else class="text-action segment-add"><StudioIcon name="add" />{{ flash.segments.length ? '添加 BIN' : flash.localFile ? '更换文件' : '选择文件' }}<input class="sr-only" type="file" :accept="flash.segments.length ? '.bin' : '.bin,.zip'" multiple aria-label="选择固件文件" @change="addLocalFiles($event.target.files); $event.target.value = ''"></label>
+                <button v-if="flash.segments.length > 1" class="text-action" @click="clearLocalFiles">清除</button>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <section v-else class="flash-state" aria-live="polite">
+          <h2>{{ isDesktop ? desktopJob?.message || '正在准备烧录' : flash.step === 'verify' ? '正在校验写入' : flash.step === 'restore' ? '正在恢复监控' : '正在写入固件' }}</h2>
+          <div v-if="!isDesktop" class="flash-progress">
+            <progress :value="flash.progress" max="100" aria-label="模拟烧录进度">{{ flash.progress }}%</progress>
+            <span>{{ flash.progress }}%</span>
+          </div>
+          <p>{{ flash.target.id }} · {{ devices.filter(device => device.id !== flash.target.id && device.online).length }} 台其他设备仍在监听</p>
+        </section>
+
+        <aside class="flash-summary" aria-label="本次烧录摘要">
+          <div class="flash-summary-heading">
+            <h2>本次烧录</h2>
+          </div>
+          <p v-if="!flashImage" class="empty">选择固件后查看完整信息。</p>
+          <template v-else>
+            <strong class="flash-selected-name">{{ flashImage.name }}</strong>
+            <dl v-if="flash.source === 'library'" class="flash-details">
+              <div v-if="flashImage.product"><dt>适用产品</dt><dd>{{ flashImage.product }}</dd></div>
+              <div v-if="flashImage.mode"><dt>写入方式</dt><dd>{{ flashImage.mode }}</dd></div>
+              <div v-if="flashImage.offset"><dt>写入地址</dt><dd><code>{{ flashImage.offset }}</code></dd></div>
+              <div v-if="flashImage.size"><dt>大小</dt><dd>{{ flashImage.size }}</dd></div>
+              <div v-if="flashImage.originalName && flashImage.originalName !== flashImage.name"><dt>原始文件名</dt><dd>{{ flashImage.originalName }}</dd></div>
+              <div v-if="flashImage.createdTime && flashImage.createdTime !== flashImage.updatedTime"><dt>上传时间</dt><dd><time>{{ flashImage.createdTime }}</time></dd></div>
+              <div v-if="flashImage.updatedTime || flashImage.date"><dt>更新时间</dt><dd><time>{{ flashImage.updatedTime || flashImage.date }}</time></dd></div>
+              <div v-if="flashImage.sha256" class="flash-details-full"><dt>SHA-256</dt><dd class="detail-mono">{{ flashImage.sha256 }}</dd></div>
+              <div class="flash-details-full"><dt>备注</dt><dd class="flash-detail-remark">{{ flashImage.remark?.trim() || '暂无备注' }}</dd></div>
+            </dl>
+            <ul v-else-if="flash.segments.length" class="segment-summary flash-segment-details">
+              <li v-for="part in flash.segments" :key="part.key"><code>{{ part.offset || '待填地址' }}</code><span>{{ part.name }}<small>{{ [firmwareSize(part.size), firmwareTime(part.file.modifiedAt || part.file.lastModified)].filter(Boolean).join(' · ') }}</small></span></li>
+            </ul>
+            <dl v-else-if="localImage" class="flash-details">
+              <div><dt>写入方式</dt><dd>按 ZIP 清单写入</dd></div>
+              <div><dt>大小</dt><dd>{{ firmwareSize(localImage.size) }}</dd></div>
+              <div v-if="firmwareTime(localImage.modifiedAt || localImage.lastModified)"><dt>文件修改时间</dt><dd>{{ firmwareTime(localImage.modifiedAt || localImage.lastModified) }}</dd></div>
+            </dl>
+          </template>
+          <p v-if="!flashBusy && flash.target?.openIssue === 'studio_busy' && !flash.warning" class="flash-warning">如该串口仍在另一窗口监听，请先在该窗口断开。</p>
+          <p v-if="flash.warning" class="flash-warning" role="alert">{{ flash.warning }}</p>
+          <div v-if="!flashBusy" class="summary-actions">
+            <button v-if="flash.warning && desktopJob?.verified" class="share-action" @click="restoreFlashMonitor">恢复监控</button>
+            <button v-else class="share-action" :disabled="!flashImage || !flash.target || pickingImage" @click="writeFirmware">开始烧录</button>
+            <button v-if="flash.warning && desktopJob?.report" class="text-action" @click="openFlashReports">打开烧录报告</button>
+            <button v-if="flash.warning && desktopJob?.report && !desktopJob.verified" class="text-action" @click="restoreFlashMonitor">恢复监控</button>
+          </div>
+          <p class="flash-foot" v-if="!isDesktop">本页使用模拟设备与固件。</p>
+        </aside>
+      </div>
+    </main>
+
+    <main v-else-if="page === 'library'" class="utility library-view" @scroll.passive="dismissFirmwareFilterOnScroll">
+      <div class="tool-heading">
+        <div><h1>固件库</h1><p v-if="fwSyncedAt">{{ fwCatalogCount }} 项固件</p><p v-else-if="!fwLive">演示固件</p></div>
+        <button v-if="fwView === 'trash'" class="text-action trash-clear" :disabled="!fwCanManage || fwBusy || !fwTrashCount" :title="fwCanManage ? undefined : '请在桌面端管理回收站'" @click="requestTrashClear"><StudioIcon name="trash" :size="16" />清空回收站</button>
+        <a v-else-if="!fwLive" class="share-action" :href="catalogPreviewUrl">打开目录预览</a>
+      </div>
+      <div class="library-controls">
+        <nav class="view-options" aria-label="固件范围">
+          <button class="text-action" :disabled="fwBusy" :aria-pressed="fwView === 'library'" @click="changeFwView('library')">有效固件</button>
+          <button class="text-action" :disabled="fwBusy" :aria-pressed="fwView === 'trash'" @click="changeFwView('trash')">回收站</button>
+        </nav>
+        <div class="search-controls">
+          <label class="library-search"><StudioIcon name="search" :size="16" /><input v-model="fwSearch" placeholder="搜索文件名或备注" aria-label="搜索固件"><button v-if="fwSearch" class="text-action" aria-label="清空搜索" @click.prevent="fwSearch = ''"><StudioIcon name="close" /></button></label>
+          <PopoverRoot v-model:open="fwFilterOpen">
+            <PopoverTrigger class="text-action library-filter" :data-active="fwFilterCount > 0"><StudioIcon name="filter" :size="16" />筛选 <small v-if="fwFilterCount">{{ fwFilterCount }}</small></PopoverTrigger>
+            <PopoverPortal>
+              <PopoverContent class="firmware-filter-menu" align="end" :side-offset="8" :collision-padding="12" aria-label="固件筛选" @close-auto-focus="restoreFirmwareFilterFocus">
+                <div class="filter-heading"><strong>筛选固件</strong><button class="text-action" :disabled="!fwFilterCount" @click="clearFwFilters">重置</button></div>
+                <div class="filter-fields">
+                  <section>
+                    <h2>适用产品</h2>
+                    <label class="library-search product-search"><StudioIcon name="search" /><input v-model="fwProductSearch" placeholder="搜索产品" aria-label="搜索产品"></label>
+                    <RadioGroupRoot v-model="fwProduct" class="product-list" aria-label="适用产品">
+                      <RadioGroupItem v-if="!fwProductSearch.trim()" value="" class="product-choice">全部产品 <StudioIcon v-if="!fwProduct" name="check" /></RadioGroupItem>
+                      <RadioGroupItem v-for="product in fwFilteredProducts" :key="product" :value="product" class="product-choice">{{ product }}<StudioIcon v-if="fwProduct === product" name="check" /></RadioGroupItem>
+                    </RadioGroupRoot>
+                    <p v-if="fwProductSearch.trim() && !fwFilteredProducts.length" class="empty">未找到该产品。</p>
+                  </section>
+                  <section>
+                    <h2>写入方式</h2>
+                    <RadioGroupRoot v-model="fwMode" class="mode-options" orientation="horizontal" aria-label="写入方式">
+                      <RadioGroupItem v-for="mode in ['', 'Full', 'OTA', '多段']" :key="mode" :value="mode" class="text-action">{{ mode || '全部' }}</RadioGroupItem>
+                    </RadioGroupRoot>
+                  </section>
+                  <section>
+                    <h2>更新时间</h2>
+                    <div class="filter-dates"><label>从<input type="date" v-model="fwDateStart" :max="fwDateEnd || undefined"></label><label>至<input type="date" v-model="fwDateEnd" :min="fwDateStart || undefined"></label></div>
+                  </section>
+                </div>
+                <div class="filter-footer"><span>{{ fwRows.length }} 项结果</span><button class="share-action" @click="fwFilterOpen = false">完成</button></div>
+              </PopoverContent>
+            </PopoverPortal>
+          </PopoverRoot>
+          <button class="text-action favorite-filter" :aria-pressed="onlyFavorites" @click="onlyFavorites = !onlyFavorites"><StudioIcon name="star" />仅看收藏 <small>{{ fwFavoriteCount }}</small></button>
+          <button v-if="!fwLive" class="text-action" @click="editFirmware()">上传固件</button>
+        </div>
+      </div>
+      <div v-if="fwFilterCount" class="filter-selection" aria-label="当前筛选">
+        <button v-if="fwProduct" class="text-action" :aria-label="'取消产品筛选 ' + fwProduct" @click="fwProduct = ''">{{ fwProduct }}<StudioIcon name="close" /></button>
+        <button v-if="fwMode" class="text-action" :aria-label="'取消写入方式筛选 ' + fwMode" @click="fwMode = ''">{{ fwMode }}<StudioIcon name="close" /></button>
+        <button v-if="fwDateStart || fwDateEnd" class="text-action" aria-label="取消日期筛选" @click="fwDateStart = ''; fwDateEnd = ''">{{ fwDateStart || '不限' }} 至 {{ fwDateEnd || '不限' }}<StudioIcon name="close" /></button>
+      </div>
+      <div v-if="fwCanManage && fwPageRows.length" class="selection-bar" aria-label="批量选择">
+        <button class="text-action page-select" :aria-pressed="fwPageSelected === fwPageRows.length ? 'true' : fwPageSelected ? 'mixed' : 'false'" :disabled="fwBusy" @click="toggleFirmwarePage">{{ fwPageSelected === fwPageRows.length ? '取消本页全选' : '本页全选' }}</button>
+        <template v-if="visibleSelection.length">
+          <span role="status">已选 {{ visibleSelection.length }} 项</span>
+          <button v-if="fwPageSelected === fwPageRows.length && visibleSelection.length < fwRows.length" class="text-action" :disabled="fwBusy" @click="selectFilteredFirmware">选择全部 {{ fwRows.length }} 项结果</button>
+          <button v-if="fwView === 'library'" class="text-action danger-action" :disabled="fwBusy" @click="moveFirmwares(visibleSelection,true)">批量移入回收站</button>
+          <button v-else class="text-action" :disabled="fwBusy" @click="moveFirmwares(visibleSelection,false)">批量恢复</button>
+          <button class="text-action" :disabled="fwBusy" @click="fwSelection = []">清除选择</button>
+        </template>
+      </div>
+      <p v-if="fwSyncError || fwFavoritesError" class="utility-notice" role="alert">{{ fwSyncError || fwFavoritesError }}</p>
+      <div v-if="fwNotice || fwBusy" class="utility-notice" role="status">
+        <p>{{ fwBusy ? '正在处理所选固件…' : fwNotice }}</p>
+        <ul v-if="fwFailures.length && !fwBusy"><li v-for="failure in fwFailures" :key="failure.id">{{ failure.name }} · {{ failure.reason }}</li></ul>
+      </div>
+      <p v-if="fwLoading && !fwSyncedAt" class="empty" role="status">正在读取固件…</p>
+      <div class="firmware-list" aria-label="固件列表">
+        <article v-for="row in fwPageRows" :key="row.id" class="firmware-row">
+          <label v-if="fwCanManage" class="firmware-check"><input type="checkbox" :aria-label="'选中 ' + row.name" :value="row.id" :disabled="fwBusy" v-model="fwSelection"></label>
+          <button class="text-action favorite-button" :aria-label="(fwFavorites.has(row.id) ? '取消收藏 ' : '收藏 ') + row.name" :aria-pressed="fwFavorites.has(row.id)" @click="toggleFavorite(row.id)"><StudioIcon name="star" :size="16" /></button>
+          <div class="firmware-info">
+            <strong :title="row.name">{{ row.name }}</strong>
+            <span>{{ [row.product, row.mode, row.offset, row.size, row.updatedTime || row.date].filter(Boolean).join(' · ') }}</span>
+            <p v-if="row.remark?.trim()" class="firmware-remark">{{ row.remark.trim() }}</p>
+          </div>
+          <div class="row-actions">
+            <button v-if="isDesktop && fwLive" class="text-action" :disabled="download.busy" @click="downloadArtifact('firmware',row.id)"><StudioIcon name="export" />{{ download.busy && download.id === row.id ? '保存中…' : '下载' }}</button>
+            <a v-else-if="fwLive" class="text-action firmware-download" :href="row.downloadUrl" target="_blank" rel="noopener"><StudioIcon name="export" />下载</a>
+            <template v-if="fwView === 'library'">
+              <button v-if="isDesktop || !fwLive" class="text-action" :disabled="fwBusy || !fwLive && (!selected.online || row.id.startsWith('preview-'))" @click="openFlash(selected,row)">烧录</button>
+              <button v-if="!fwLive" class="text-action" @click="editFirmware(row)">编辑</button>
+              <button class="text-action firmware-remove" :aria-label="'删除 ' + row.name" :disabled="!fwCanManage || fwBusy" title="移入回收站" @click="moveFirmwares([row.id],true)"><StudioIcon name="trash" :size="16" /><span>删除</span></button>
+            </template>
+            <button v-else class="text-action" :disabled="!fwCanManage || fwBusy" @click="moveFirmwares([row.id],false)">恢复</button>
+          </div>
+        </article>
+        <p v-if="!fwRows.length && !fwLoading && !fwSyncError" class="empty">{{ onlyFavorites ? '没有符合条件的收藏。' : '没有符合条件的固件。' }}</p>
+      </div>
+      <nav v-if="fwRows.length" class="catalog-pagination firmware-pagination" aria-label="固件分页">
+        <div class="firmware-page-controls">
+          <button class="text-action" :disabled="fwPage <= 1" @click="fwPage -= 1">上一页</button>
+          <span>第 {{ fwPage }} / {{ fwPageCount }} 页 · {{ fwRows.length }} 项</span>
+          <button class="text-action" :disabled="fwPage >= fwPageCount" @click="fwPage += 1">下一页</button>
+        </div>
+        <div class="firmware-page-size">
+          <PopoverRoot v-model:open="fwPageSizeOpen">
+            <PopoverTrigger class="text-action" aria-label="每页条数">每页 {{ fwPageSize }} 条 <StudioIcon name="chevron" :size="12" /></PopoverTrigger>
+            <PopoverPortal>
+              <PopoverContent class="firmware-filter-menu page-size-menu" align="end" :side-offset="6" :collision-padding="8" aria-label="选择每页条数">
+                <RadioGroupRoot :model-value="String(fwPageSize)" aria-label="固件库每页条数" @update:model-value="changeFirmwarePageSize(Number($event))">
+                  <RadioGroupItem v-for="size in firmwarePageSizes" :key="size" :value="String(size)" class="product-choice">{{ size }} 条<StudioIcon v-if="fwPageSize === size" name="check" /></RadioGroupItem>
+                </RadioGroupRoot>
+              </PopoverContent>
+            </PopoverPortal>
+          </PopoverRoot>
+        </div>
+      </nav>
+      <DialogRoot :open="Boolean(fwMove)" @update:open="(open) => { if (!open) fwMove = null }">
+        <DialogPortal>
+          <DialogOverlay class="overlay" />
+          <DialogContent v-if="fwMove" class="confirm-firmware">
+            <DialogTitle>移入回收站</DialogTitle>
+            <DialogDescription>{{ fwMove.name || `${fwMove.ids.length} 项固件` }}将从有效固件列表移除。</DialogDescription>
+            <p v-if="fwLive && fwTrashCount + fwMove.ids.length > 50" class="flash-warning">回收站最多保留 50 项，超出后最早移入的记录会被彻底删除。</p>
+            <div class="row-actions"><DialogClose class="text-action">取消</DialogClose><button class="share-action danger-confirm" @click="moveFirmwares(fwMove.ids,true,true)">移入回收站</button></div>
+          </DialogContent>
+        </DialogPortal>
+      </DialogRoot>
+      <DialogRoot :open="Boolean(fwPurge)" @update:open="(open) => { if (!open) fwPurge = null }">
+        <DialogPortal>
+          <DialogOverlay class="overlay" />
+          <DialogContent v-if="fwPurge" class="confirm-firmware">
+            <DialogTitle>清空回收站</DialogTitle>
+            <DialogDescription>将永久删除回收站中的 {{ fwPurge.length }} 项固件，包含当前筛选未显示的条目。此操作无法恢复。</DialogDescription>
+            <div class="row-actions"><DialogClose class="text-action">取消</DialogClose><button class="share-action danger-confirm" @click="clearTrash">永久删除 {{ fwPurge.length }} 项</button></div>
+          </DialogContent>
+        </DialogPortal>
+      </DialogRoot>
+      <DialogRoot :open="fwEditor !== ''" @update:open="(open) => { if (!open) fwEditor = '' }">
+        <DialogPortal>
+          <DialogOverlay class="overlay" />
+          <DialogContent class="drawer">
+            <div class="drawer-head"><DialogTitle>{{ fwEditor === 'edit' ? '编辑固件' : '上传固件' }}</DialogTitle><DialogClose class="text-action">关闭</DialogClose></div>
+            <DialogDescription class="drawer-description">这里仅编辑预览数据。</DialogDescription>
+            <form class="utility-form" @submit.prevent="saveFirmware">
+              <label v-if="fwEditor === 'upload'">选择固件<input type="file" accept=".bin,.fw,.ufw,.zip" @change="useFirmwareFile"></label>
+              <label>显示名称<input v-model="fwDraft.name" placeholder="留空使用文件名"></label>
+              <label>适用产品<input v-model="fwDraft.product"></label>
+              <label>固件模式<select v-model="fwDraft.mode"><option>Full</option><option>OTA</option><option>多段</option></select></label>
+              <label v-if="fwDraft.mode === 'OTA'">烧录地址<input v-model="fwDraft.offset" placeholder="例如 0x20000"></label>
+              <p v-if="fwError" class="utility-notice" role="alert">{{ fwError }}</p>
+              <button class="share-action" type="submit">{{ fwEditor === 'edit' ? '保存' : '加入预览固件库' }}</button>
+            </form>
+          </DialogContent>
+        </DialogPortal>
+      </DialogRoot>
+    </main>
+
+    <main v-else-if="page === 'http'" class="utility http-view">
+      <div class="tool-heading">
+        <div><h1>接口测试</h1><p>发送 HTTP 请求，查看状态码、响应头和响应体。</p></div>
+      </div>
+      <RadioGroupRoot v-model="httpMode" class="http-modes" aria-label="请求输入方式" orientation="horizontal" :disabled="sending">
+        <RadioGroupItem class="text-action" value="curl">cURL 命令</RadioGroupItem>
+        <RadioGroupItem class="text-action" value="editor">请求编辑器</RadioGroupItem>
+      </RadioGroupRoot>
+      <section v-if="httpMode === 'curl'" class="curl-composer">
+        <label for="curl-command">粘贴一条 cURL 命令</label>
+        <textarea id="curl-command" v-model="curlInput" rows="4" placeholder="curl 'https://iot.studio.jimitu.top/studio/api/health'" @keydown.ctrl.enter.prevent="importCurl(true)" @keydown.meta.enter.prevent="importCurl(true)"></textarea>
+        <div class="row-actions">
+          <button class="text-action fill-example" :disabled="sending" @click="fillCurlExample">填入健康检查示例</button>
+          <button class="text-action" :disabled="sending || !curlInput.trim()" @click="importCurl(false)">导入编辑器</button>
+          <button class="share-action" :disabled="sending || !curlInput.trim()" @click="importCurl(true)">{{ sending ? '发送中…' : isDesktop ? '发送 cURL' : '运行演示' }}</button>
+        </div>
+      </section>
+      <form v-else class="request-line" @submit.prevent="runRequest">
+        <select v-model="request.method" aria-label="请求方法"><option v-for="method in httpMethods" :key="method">{{ method }}</option></select>
+        <input v-model="request.url" aria-label="请求 URL" placeholder="/studio/api/health">
+        <button class="share-action" type="submit" :disabled="sending">{{ sending ? '发送中…' : isDesktop ? '发送请求' : '发送演示请求' }}</button>
+      </form>
+      <p v-if="curlNotice" class="utility-notice">{{ curlNotice }}</p>
+      <p v-if="requestError" class="utility-notice" role="alert">{{ requestError }}</p>
+      <p v-if="httpCopyStatus" class="utility-notice" role="status">{{ httpCopyStatus }}</p>
+      <div class="http-grid">
+        <section class="http-request" aria-label="请求">
+          <div class="work-header">
+            <h2>{{ httpMode === 'curl' ? '已发送的请求' : '请求' }}</h2>
+            <button v-if="sentRequest && (httpMode === 'curl' || requestTab === '已发送')" class="text-action" @click="copyHttp(sentRequest, '请求')"><StudioIcon name="copy" />复制请求</button>
+            <nav v-if="httpMode === 'editor'" class="view-options" aria-label="请求内容">
+              <button v-for="tab in ['参数','请求头','请求体','已发送']" :key="tab" class="text-action" :aria-pressed="requestTab === tab" @click="requestTab = tab">{{ tab }}<small v-if="tab === '参数' && paramsCount">{{ paramsCount }}</small><small v-if="tab === '请求头' && headersCount">{{ headersCount }}</small></button>
+            </nav>
+          </div>
+          <div v-if="httpMode === 'curl' || requestTab === '已发送'">
+            <pre v-if="sentRequest" class="example-code">{{ sentRequest }}</pre>
+            <p v-else class="empty">发送后会显示实际提交的地址、请求头和请求体。</p>
+          </div>
+          <div v-else-if="requestTab !== '请求体'" class="request-fields">
+            <div class="field-row field-captions"><span>{{ editingParams ? '参数名' : '请求头名称' }}</span><span>值</span></div>
+            <div v-for="(row,index) in requestFields" :key="row.id" class="field-row">
+              <input v-model="row.key" :aria-label="(editingParams ? '参数名 ' : '请求头名称 ') + (index+1)" :placeholder="editingParams ? 'product' : 'Accept'">
+              <input v-model="row.value" :aria-label="'值 ' + (index+1)" :placeholder="editingParams ? 'ESP32-S3' : 'application/json'">
+              <button class="text-action field-remove" :aria-label="'移除第 ' + (index+1) + ' 项'" @click="removeRequestField(row.id)"><StudioIcon name="close" /></button>
+            </div>
+            <button class="text-action field-add" @click="addRequestField"><StudioIcon name="add" />{{ editingParams ? '添加参数' : '添加请求头' }}</button>
+          </div>
+          <div v-else-if="request.form.length" class="multipart-fields">
+            <label v-for="row in request.form" :key="row.id">
+              <span>{{ row.key }}<small v-if="row.kind === 'file'"> · {{ row.file?.name || row.value }}</small></span>
+              <input v-if="row.kind === 'file'" type="file" :aria-label="'选择 ' + row.key + ' 的文件'" @change="row.file = $event.target.files[0] || null">
+              <input v-else v-model="row.value" :aria-label="row.key">
+            </label>
+          </div>
+          <textarea v-else v-model="request.body" class="request-editor" rows="7" aria-label="请求体" placeholder="JSON 或表单内容"></textarea>
+        </section>
+        <section class="http-response" aria-label="响应">
+          <div class="work-header">
+            <h2>响应 <small v-if="response" class="response-status" :data-ok="response.status < 400">{{ response.status }} {{ response.statusText }}</small></h2>
+            <nav class="view-options" aria-label="响应内容">
+              <button v-for="tab in ['响应体','响应头']" :key="tab" class="text-action" :aria-pressed="responseTab === tab" @click="responseTab = tab">{{ tab }}</button>
+            </nav>
+          </div>
+          <template v-if="response">
+            <div class="response-actions">
+              <p class="response-meta" role="status">{{ isDesktop ? `${response.time} ms` : '模拟' }} · {{ response.truncated ? '≥ ' : '' }}{{ response.size }} B<span v-if="response.truncated"> · 仅预览前 1 MiB</span></p>
+              <button class="text-action" :disabled="!responseText" @click="copyHttp(responseText, responseTab)"><StudioIcon name="copy" />复制{{ responseTab }}</button>
+            </div>
+            <p v-if="request.followRedirects && response.url" class="response-url">{{ response.url }}</p>
+            <pre class="example-code">{{ responseText || (responseTab === '响应体' ? '无响应体' : '无响应头') }}</pre>
+          </template>
+          <p v-else class="empty" role="status">{{ sending ? '等待服务器响应…' : '发送后在这里查看响应。' }}</p>
+        </section>
+      </div>
+    </main>
+
+    <main v-else-if="page === 'settings'" class="utility settings-view">
+      <div class="tool-heading"><div><h1>设置</h1><p>管理本机日志和下载文件。</p></div></div>
+      <p v-if="!isDesktop" class="empty">目录设置和清理在桌面应用中可用。</p>
+      <section class="settings-section">
+        <h2>软件更新</h2>
+        <p>从 GitHub Releases 检查芯工坊桌面版更新。</p>
+        <div class="row-actions">
+          <button class="text-action" :disabled="!isDesktop || softwareUpdate.busy" @click="checkSoftwareUpdate">{{ softwareUpdate.busy ? '检查中…' : '检查更新' }}</button>
+          <button v-if="softwareUpdate.result?.available" class="share-action" @click="openSoftwareRelease">打开新版下载</button>
+        </div>
+        <p v-if="softwareUpdate.error" class="settings-feedback" role="status">{{ softwareUpdate.error }}</p>
+        <p v-else-if="softwareUpdate.result" class="settings-feedback" role="status">当前版本 {{ softwareUpdate.result.current }}。{{ softwareUpdate.result.available ? '可下载 ' + softwareUpdate.result.latest : softwareUpdate.result.unpublished ? '仓库暂无正式发布。' : '当前已是最新正式版。' }}</p>
+      </section>
+      <p v-if="settingsLoadError" class="utility-notice" role="alert">{{ settingsLoadError }} <button class="text-action" @click="loadSettings">重试</button></p>
+      <section v-for="kind in ['logs','downloads']" :key="kind" class="settings-section">
+        <h2>{{ kind === 'logs' ? '日志保存位置' : '下载位置' }}</h2>
+        <p>{{ kind === 'logs' ? '日志自动写入此目录。更改位置后，新会话使用新目录。' : '固件和 Agent 技能包都保存到此目录。' }}</p>
+        <form class="settings-directory" @submit.prevent="directoryAction(kind,'save')">
+          <input v-model="settingsPaths[kind].path" :aria-label="kind === 'logs' ? '日志保存目录' : '下载保存目录'" placeholder="选择非 C 盘的文件夹" :disabled="!isDesktop || settingsLoading || settingsPaths[kind].busy">
+          <button class="text-action" type="button" :disabled="!isDesktop || settingsLoading || settingsPaths[kind].busy" @click="directoryAction(kind,'choose')">选择文件夹</button>
+          <button class="text-action" type="button" :disabled="!isDesktop || !settingsPaths[kind].saved || settingsPaths[kind].busy" @click="directoryAction(kind,'open')"><StudioIcon name="folder" />打开</button>
+          <button class="share-action" type="submit" :disabled="!isDesktop || settingsPaths[kind].busy || !settingsPaths[kind].path.trim() || settingsPaths[kind].path.trim() === settingsPaths[kind].saved">保存</button>
+        </form>
+        <p v-if="settingsPaths[kind].error || settingsPaths[kind].message" class="settings-feedback" role="status">{{ settingsPaths[kind].error || settingsPaths[kind].message }}</p>
+      </section>
+      <section class="settings-section">
+        <h2>清理历史日志</h2>
+        <p>按最后写入时间检查当前日志目录。正在采集的会话会跳过。</p>
+        <form class="cleanup-options" @submit.prevent="inspectCleanup">
+          <label>保留最近<input v-model.number="retentionDays" type="number" min="1" max="3650" required aria-label="保留天数" :disabled="!isDesktop || cleanupBusy">天</label>
+          <button class="text-action" type="submit" :disabled="!isDesktop || cleanupBusy || settingsLoading || !settingsPaths.logs.saved || settingsPaths.logs.path.trim() !== settingsPaths.logs.saved">{{ cleanupBusy ? '处理中…' : '检查可清理日志' }}</button>
+        </form>
+        <p v-if="cleanupMessage" class="settings-feedback" role="status">{{ cleanupMessage }}</p>
+        <ul v-if="cleanupFailures.length" class="cleanup-errors"><li v-for="failure in cleanupFailures" :key="failure.name">{{ failure.name }} · {{ failure.error }}</li></ul>
+      </section>
+      <DialogRoot :open="Boolean(cleanupPlan)" @update:open="(open) => { if (!open) cleanupPlan = null }">
+        <DialogPortal>
+          <DialogOverlay class="overlay" />
+          <DialogContent v-if="cleanupPlan" class="confirm-firmware">
+            <DialogTitle>清理历史日志</DialogTitle>
+            <DialogDescription>将删除 {{ cleanupPlan.days }} 天前的 {{ cleanupPlan.entries.length }} 个历史会话（日志共 {{ firmwareSize(cleanupPlan.bytes) || '0 B' }}）。删除后无法恢复。</DialogDescription>
+            <p class="settings-feedback"><code>{{ cleanupPlan.root }}</code></p>
+            <div class="row-actions"><DialogClose class="text-action">取消</DialogClose><button class="share-action danger-confirm" @click="applyCleanup">确定清理</button></div>
+          </DialogContent>
+        </DialogPortal>
+      </DialogRoot>
+    </main>
+
+    <main v-else class="utility docs-view">
+      <div class="tool-heading">
+        <div><h1>API 文档</h1><p>查阅请求参数和响应示例，也可把接口填入请求编辑器。</p></div>
+        <button v-if="isDesktop" class="text-action skill-download" :disabled="download.busy" @click="downloadArtifact('skill')"><StudioIcon name="export" :size="17" />{{ download.busy && download.kind === 'skill' ? '保存中…' : '下载 Agent 技能包' }}</button>
+        <a v-else class="text-action skill-download" href="https://iot.studio.jimitu.top/skills/jimi-studio.zip" download><StudioIcon name="export" :size="17" />下载 Agent 技能包</a>
+      </div>
+      <div class="docs-toolbar">
+        <nav class="docs-categories" aria-label="接口分类">
+          <button v-for="category in apiCategories" :key="category" class="text-action" :aria-pressed="apiCategory === category && !apiSearch.trim()" @click="chooseApiCategory(category)">{{ category }}</button>
+        </nav>
+        <label class="docs-search"><StudioIcon name="search" /><input v-model="apiSearch" placeholder="搜索全部接口" aria-label="搜索接口"></label>
+      </div>
+      <div v-if="activeApi" class="docs-grid">
+        <nav class="docs-index" aria-label="接口目录">
+          <section v-for="group in apiGroups" :key="group.category">
+            <h2 v-if="apiSearch.trim()">{{ group.category }}</h2>
+            <button v-for="item in group.items" :key="item.id" class="api-picker" :aria-current="activeApi?.id === item.id ? 'page' : undefined" @click="apiId = item.id"><span>{{ item.method }}</span>{{ item.name }}</button>
+          </section>
+        </nav>
+        <article class="api-detail">
+          <div class="tool-heading">
+            <h2>{{ activeApi.name }}</h2>
+            <button class="share-action" @click="tryApi">在接口测试中打开</button>
+          </div>
+          <code class="api-route">{{ activeApi.method }} {{ activeApi.path }}</code>
+          <p>{{ activeApi.desc }}</p>
+          <div v-if="apiParams.length" class="api-params">
+            <h3>请求参数</h3>
+            <div class="api-param api-param-legend"><span>字段</span><span>说明</span></div>
+            <div v-for="parameter in apiParams" :key="parameter.place + parameter.name" class="api-param">
+              <div><strong>{{ parameter.name }}</strong><small>{{ parameter.place }} · {{ parameter.type }} · {{ parameter.required ? '必填' : '可选' }}</small></div>
+              <p>{{ parameter.desc }}</p>
+            </div>
+          </div>
+          <details v-if="activeApi.responseExample" class="api-example" :key="activeApi.id">
+            <summary>响应示例 <StudioIcon name="chevron" /></summary>
+            <pre class="example-code">{{ activeApi.responseExample }}</pre>
+          </details>
+        </article>
+      </div>
+      <div v-else class="docs-empty">
+        <StudioIcon name="search" :size="22" />
+        <strong>没有匹配的接口</strong>
+        <button class="text-action" @click="apiSearch = ''">清除搜索</button>
+      </div>
+    </main>
+      </div>
+    </div>
+    <Transition name="download-toast">
+      <aside v-if="download.path || download.error" class="download-toast" :role="download.error ? 'alert' : 'status'" @pointerenter="holdDownloadNotice" @pointerleave="scheduleDownloadNotice" @focusin="holdDownloadNotice" @focusout="scheduleDownloadNotice">
+        <div class="download-toast-title">
+          <StudioIcon :name="download.error ? 'export' : 'check'" :size="16" />
+          <strong>{{ download.error ? '下载失败' : '已保存' }}</strong>
+          <button class="text-action" aria-label="关闭下载通知" @click="dismissDownloadNotice"><StudioIcon name="close" :size="16" /></button>
+        </div>
+        <p v-if="download.error">{{ download.error }}</p>
+        <template v-else><p><code>{{ download.path }}</code></p><button class="text-action" @click="directoryAction('downloads','open')"><StudioIcon name="folder" />打开下载目录</button></template>
+      </aside>
+    </Transition>
+    <DialogRoot :open="drawer !== ''" @update:open="closeDrawer">
+      <DialogPortal>
+        <DialogOverlay class="overlay" />
+        <DialogContent class="drawer">
+          <div class="drawer-head">
+            <DialogTitle>{{ drawerTitle }}</DialogTitle>
+            <DialogClose class="text-action">关闭</DialogClose>
+          </div>
+          <DialogDescription class="drawer-description">{{ drawerDescription }}</DialogDescription>
+          <div v-if="drawer === 'devices' || drawer === 'compare'" class="device-list">
+            <template v-for="item in devices" :key="item.id">
+              <button v-if="drawer !== 'compare' || item.id !== selectedId" class="device-row" :aria-pressed="(drawer === 'compare' ? compareId : selectedId) === item.id" @click="pickFromDrawer(item.id)">
+                <i class="status-dot" :class="{ offline: !item.online }"></i>
+                <span><strong>{{ item.name }}</strong><small>{{ [item.id === item.name ? '' : item.id, connectionState(item)].filter(Boolean).join(' · ') }}</small></span>
+                <small>{{ isDesktop && item.present && !item.online ? (item.status === 'failed' ? '重试' : '连接') : (drawer === 'compare' ? compareId : selectedId) === item.id ? '当前设备' : '查看' }}</small>
+              </button>
+            </template>
+            <p v-if="!devices.length" class="empty">未检测到串口。接入 USB 设备后，列表会自动更新。</p>
+          </div>
+          <template v-else-if="drawer === 'agent'">
+            <div class="drawer-session"><strong>{{ selected.name }}</strong><span>{{ selected.seq || selected.lines.at(-1)?.seq ? '最新 #' + (selected.seq || selected.lines.at(-1)?.seq) : '暂无日志' }}</span></div>
+            <label class="drawer-field">想让 Agent 看什么？<textarea v-model="question" rows="3"></textarea></label>
+            <label class="drawer-field">将复制到对话的内容<textarea :value="agentPrompt" id="agent-prompt" rows="8" readonly></textarea></label>
+            <button class="share-action" @click="copyAgent"><StudioIcon name="copy" />复制给 Agent</button>
+            <div v-if="isDesktop" class="row-actions device-grant">
+              <button v-if="agentGrant?.[0] === selected.id && agentGrant?.[1] === selected.mac" class="text-action" @click="setAgentGrant(true)">撤销 Agent 烧录授权</button>
+              <button v-else class="text-action" :disabled="!selected.mac || !selected.present" @click="setAgentGrant()">授权 Agent 烧录此设备</button>
+            </div>
+            <p class="drawer-status" role="status">{{ copyStatus }}</p>
+          </template>
+          <template v-else-if="drawer === 'path'">
+            <p class="drawer-session">{{ drawerPath }}</p>
+            <button class="share-action" @click="copyPath"><StudioIcon name="copy" />复制路径</button>
+            <p class="drawer-status" role="status">{{ copyStatus }}</p>
+          </template>
+        </DialogContent>
+      </DialogPortal>
+    </DialogRoot>
+  </div>
+</script>
+<script><!-- PREVIEW_JS --></script>
+</body>
+</html>

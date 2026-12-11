@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>芯工坊 · 全屏工作台预览</title>
+  <style><!-- PREVIEW_CSS --></style>
+</head>
+<body>
+<div id="app"></div>
+<script type="text/x-template" id="workspace">
+  <div class="workspace" :class="{ focused: focusMode }">
+    <header v-if="!focusMode" class="masthead">
+      <div class="identity">
+        <StudioIcon name="brand" :size="19" class="brand-icon" />
+        <strong>芯工坊<span class="studio-name"> Studio</span></strong>
+      </div>
+      <nav class="navigation-capsule" aria-label="工作台导航">
+        <button v-for="item in pages" :key="item.id" class="navigation-tab"
+          :aria-current="item.id === page ? 'page' : undefined" @click="selectPage(item.id)">{{ item.title }}</button>
+      </nav>
+      <div class="compact-navigation">
+        <DropdownMenuRoot>
+          <DropdownMenuTrigger class="button tool-trigger" aria-label="工作台导航">{{ currentPage.title }} <StudioIcon name="chevron" /></DropdownMenuTrigger>
+          <DropdownMenuPortal>
+            <DropdownMenuContent class="tool-menu" align="center" :side-offset="8">
+              <DropdownMenuItem v-for="item in pages" :key="item.id" class="menu-item" @select="selectPage(item.id)">
+                <span>{{ item.title }}</span><small>{{ item.id === page ? '当前' : '' }}</small>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenuPortal>
+        </DropdownMenuRoot>
+      </div>
+    </header>
+
+    <template v-if="page === 'serial'">
+      <div class="device-bar">
+        <div class="tabs" aria-label="固定设备">
+          <button v-for="item in pinnedDevices" :key="item.id" class="device-tab" :aria-pressed="item.id === selectedId" @click="selectDevice(item.id)">
+            <i class="dot" :class="{ offline: !item.online }" aria-hidden="true"></i>
+            <strong>{{ item.name }}</strong><small>{{ item.id }}</small>
+          </button>
+          <button class="button more-devices" @click="drawer = 'devices'">全部设备 <small>{{ devices.length }}</small></button>
+        </div>
+        <div class="toolbar">
+          <button class="button small-action" :aria-pressed="compare" @click="toggleCompare">{{ compare ? '单台' : '双机对照' }}</button>
+          <button class="button small-action" :aria-pressed="focusMode" @click="focusMode = !focusMode">{{ focusMode ? '退出专注' : '专注' }}</button>
+          <button class="button agent-action" @click="openAgent">给 Agent 看 <StudioIcon name="agent" :size="13" /></button>
+        </div>
+      </div>
+
+      <main class="console-area" :class="{ split: compareDevice }" aria-label="串口日志">
+        <section v-for="item in shownDevices" :key="item.id" class="console-panel" :aria-label="item.name + '日志'">
+          <header class="console-heading">
+            <span class="console-name"><i class="dot" :class="{ offline: !item.online }" aria-hidden="true"></i><strong>{{ item.name }}</strong><span>{{ item.id }} · {{ item.resetting ? '复位中' : item.online ? '监听中' : '已断开' }}</span></span>
+            <span class="console-controls">
+              <button class="button compact reset-action" :aria-label="'复位 ' + item.name" :disabled="!item.online || item.resetting" @click="resetDevice(item)"><StudioIcon name="reset" :size="13" />{{ item.resetting ? '复位中' : '复位' }}</button>
+              <button class="button compact export-action" :aria-label="'导出 ' + item.name + '日志'" :disabled="!item.lines.length" @click="exportLogs(item)"><StudioIcon name="export" :size="13" />导出</button>
+              <button v-if="compareDevice && item.id !== selected.id" class="button compact" @click="drawer = 'compare'">换设备</button>
+              <DropdownMenuRoot>
+                <DropdownMenuTrigger class="button compact" :aria-label="item.name + '日志操作'"><StudioIcon name="more" :size="17" /></DropdownMenuTrigger>
+                <DropdownMenuPortal><DropdownMenuContent class="tool-menu" align="end" :side-offset="6">
+                  <DropdownMenuItem class="menu-item" @select="toggleSearch(item)">{{ item.searchOpen ? '关闭筛选' : '筛选日志' }}</DropdownMenuItem>
+                  <DropdownMenuItem class="menu-item" @select="item.follow = !item.follow">{{ item.follow ? '暂停跟随' : '跟随最新' }}</DropdownMenuItem>
+                  <DropdownMenuItem class="menu-item" @select="copyLogs(item)">复制可见日志</DropdownMenuItem>
+                  <DropdownMenuItem class="menu-item" @select="openPath(item)">查看日志位置</DropdownMenuItem>
+                </DropdownMenuContent></DropdownMenuPortal>
+              </DropdownMenuRoot>
+            </span>
+          </header>
+          <div v-if="item.searchOpen" class="log-search">
+            <label><span class="sr-only">{{ item.name }}筛选日志</span><input v-model="item.search" placeholder="筛选时间、序号或关键词"></label>
+            <button class="button compact" @click="toggleSearch(item)">关闭筛选</button>
+          </div>
+          <div class="log-surface" :data-port="item.id" tabindex="0">
+            <div v-if="filteredLines(item).length === 0" class="empty">没有匹配的日志。</div>
+            <div class="log-line" v-for="line in filteredLines(item)" :key="line.seq" :class="line.level.toLowerCase()">
+              <span class="seq">#{{ line.seq }}</span><time>{{ line.time }}</time><span class="level">{{ line.level }}</span><span class="log-text"><b>{{ line.tag }}</b>{{ line.message }}</span>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer v-if="!focusMode" class="statusbar">
+        <span><i class="dot" aria-hidden="true"></i>{{ onlineCount }} 台监听中<span class="status-detail"> · {{ selected.baud }} bps</span></span>
+        <button class="text-button" @click="openPath(selected)">日志位置</button>
+        <span v-if="feedback" class="action-status" role="status">{{ feedback }}</span>
+        <span class="demo">演示数据</span>
+      </footer>
+    </template>
+
+    <main v-else class="tool-page">
+      <button class="button" @click="selectPage('serial')">返回串口工作台</button>
+      <h1>{{ currentPage.title }}</h1>
+      <p>{{ currentPage.note }}</p>
+      <section v-if="page === 'flash'" class="sample-panel">
+        <label>目标设备<select v-model="flashDevice"><option v-for="item in devices" :value="item.id" :key="item.id">{{ item.name }} · {{ item.id }}</option></select></label>
+        <label>固件来源<select><option>固件库</option><option>本地文件</option></select></label>
+        <button class="button primary" @click="demonstrate('已选中 '+flashDevice+'。当前只预览界面。')">核对目标</button>
+      </section>
+      <section v-else-if="page === 'http'" class="sample-panel">
+        <label>粘贴 cURL<textarea v-model="curl" rows="4"></textarea></label>
+        <button class="button primary" @click="demonstrate('已读取演示请求，预览页不会发起网络请求。')">预览请求</button>
+      </section>
+      <section v-else class="sample-panel">
+        <label>搜索<input v-model="toolSearch" placeholder="输入关键词"></label>
+        <p v-for="label in searchedTools" :key="label" class="sample-row">{{ label }}</p>
+        <p v-if="!searchedTools.length" class="sample-row">没有匹配项</p>
+      </section>
+      <p v-if="demoNotice" class="demo-banner" role="status">{{ demoNotice }}</p>
+    </main>
+
+    <DialogRoot :open="drawer !== ''" @update:open="closeDrawer">
+      <DialogPortal>
+        <DialogOverlay class="drawer-overlay" />
+        <DialogContent class="drawer-content" :class="{ 'agent-drawer': drawer === 'agent' }">
+          <div class="drawer-head"><DialogTitle>{{ drawerTitle }}</DialogTitle><DialogClose class="button compact" aria-label="关闭">×</DialogClose></div>
+          <DialogDescription class="muted">{{ drawerDescription }}</DialogDescription>
+          <div v-if="drawer === 'devices' || drawer === 'compare'" class="drawer-devices">
+            <template v-for="item in devices" :key="item.id">
+              <button v-if="drawer !== 'compare' || item.id !== selectedId" class="drawer-device" :aria-pressed="(drawer==='compare' ? compareId : selectedId) === item.id" @click="pickFromDrawer(item.id)">
+                <i class="dot" :class="{ offline: !item.online }" aria-hidden="true"></i>
+                <span><strong>{{ item.name }}</strong><small>{{ item.id }} · {{ item.online ? '监听中' : '已断开' }}</small></span>
+                <span>{{ (drawer==='compare' ? compareId : selectedId) === item.id ? '当前' : '查看' }}</span>
+              </button>
+            </template>
+          </div>
+          <template v-else-if="drawer === 'agent'">
+            <div class="drawer-context"><strong>{{ selected.name }} · {{ selected.id }}</strong><span>最新日志 #{{ selected.lines.at(-1).seq }} · 本机只读</span></div>
+            <label class="agent-field">你想让 Agent 看什么？<textarea v-model="question" rows="3"></textarea></label>
+            <label class="agent-field">即将复制的内容<textarea v-model="agentPrompt" id="agent-prompt" rows="7" readonly></textarea></label>
+            <button class="button primary drawer-primary" @click="copyAgent">复制到 Agent 对话</button>
+            <p class="muted" role="status">{{ copyStatus }}</p>
+          </template>
+          <template v-else-if="drawer === 'path'">
+            <p class="drawer-context path">{{ drawerPath }}</p>
+            <button class="button primary" @click="copyPath">复制路径</button>
+            <p class="muted" role="status">{{ copyStatus }}</p>
+          </template>
+        </DialogContent>
+      </DialogPortal>
+    </DialogRoot>
+  </div>
+</script>
+<script><!-- PREVIEW_JS --></script>
+</body>
+</html>

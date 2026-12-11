@@ -1,0 +1,1087 @@
+use std::{
+    collections::{BTreeMap, HashSet},
+    env, fs, io,
+    io::{BufRead, BufReader, Read, Write},
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+use chrono::Local;
+use jimi_serial_prototype::{agent, storage};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use serialport::{SerialPortInfo, SerialPortType};
+use wry::http::{Request, Response};
+
+use crate::{
+    capture::{Session, Status},
+    maintenance, studio_http,
+};
+
+const MAX_IMAGE: usize = 50 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct Backend {
+    root: Arc<Mutex<PathBuf>>,
+    downloads: Arc<Mutex<PathBuf>>,
+    state_dir: PathBuf,
+    sessions: Arc<Mutex<BTreeMap<String, Session>>>,
+    baud: Arc<Mutex<BTreeMap<String, u32>>>,
+    agent_target: Arc<Mutex<Option<(String, String)>>>,
+    job: Arc<Mutex<Value>>,
+    startup_port: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PortRequest {
+    port: String,
+    baud: Option<u32>,
+    #[serde(default)]
+    after: u64,
+    #[serde(default)]
+    session: String,
+    #[serde(default, rename = "cursorOnly")]
+    cursor_only: bool,
+}
+
+#[derive(Deserialize)]
+struct SendRequest {
+    port: String,
+    session: String,
+    text: String,
+    format: String,
+    ending: String,
+}
+
+fn serial_payload(params: &SendRequest) -> io::Result<(Vec<u8>, String)> {
+    if params.text.len() > 12_288 {
+        return Err(invalid("指令过长"));
+    }
+    let mut bytes = match params.format.as_str() {
+        "text" => params.text.as_bytes().to_vec(),
+        "hex" => {
+            let digits = params
+                .text
+                .bytes()
+                .filter(|byte| !byte.is_ascii_whitespace())
+                .collect::<Vec<_>>();
+            if digits.len() % 2 != 0 || !digits.iter().all(u8::is_ascii_hexdigit) {
+                return Err(invalid("HEX 指令每个字节需要两位十六进制数字"));
+            }
+            digits
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect()
+        }
+        _ => return Err(invalid("请选择文本或 HEX 模式")),
+    };
+    if bytes.is_empty() {
+        return Err(invalid("请输入要发送的指令"));
+    }
+    bytes.extend_from_slice(match params.ending.as_str() {
+        "none" => b"",
+        "lf" => b"\n",
+        "cr" => b"\r",
+        "crlf" => b"\r\n",
+        _ => return Err(invalid("未知换行方式")),
+    });
+    if bytes.len() > 4096 {
+        return Err(invalid("单条串口指令不能超过 4 KiB"));
+    }
+    let label = if params.format == "hex" {
+        format!(
+            "[TX HEX] {}",
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    } else {
+        format!("[TX] {}", String::from_utf8_lossy(&bytes).escape_debug())
+    };
+    Ok((bytes, label))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sends_text_and_hex_with_the_selected_line_ending() {
+        let mut request = SendRequest {
+            port: "COM12".into(),
+            session: "test-session".into(),
+            text: "ping".into(),
+            format: "text".into(),
+            ending: "crlf".into(),
+        };
+        let (bytes, label) = serial_payload(&request).unwrap();
+        assert_eq!(bytes, b"ping\r\n");
+        assert_eq!(label, "[TX] ping\\r\\n");
+
+        request.text = "aF 00".into();
+        request.format = "hex".into();
+        request.ending = "none".into();
+        let (bytes, label) = serial_payload(&request).unwrap();
+        assert_eq!(bytes, [0xaf, 0]);
+        assert_eq!(label, "[TX HEX] AF 00");
+
+        request.text = "AF 0".into();
+        assert!(serial_payload(&request).is_err());
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DirectoryKind {
+    Logs,
+    Downloads,
+}
+
+#[derive(Deserialize)]
+struct DirectoryRequest {
+    kind: DirectoryKind,
+    path: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct CleanupRequest {
+    days: u32,
+    root: Option<PathBuf>,
+    #[serde(default)]
+    entries: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum DownloadRequest {
+    Skill,
+    Firmware { id: String },
+}
+
+#[derive(Clone, Deserialize)]
+struct FlashRequest {
+    port: String,
+    mac: String,
+    #[serde(default)]
+    firmware: String,
+    #[serde(default)]
+    image: String,
+    #[serde(default)]
+    offset: String,
+    #[serde(default)]
+    parts: Vec<FlashPart>,
+}
+
+#[derive(Deserialize)]
+struct AgentTarget {
+    port: String,
+    mac: String,
+}
+
+#[derive(Clone, Deserialize)]
+struct FlashPart {
+    image: String,
+    offset: String,
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::other(message.into())
+}
+
+fn port_name(value: &str) -> io::Result<String> {
+    agent::normalize_port(value).ok_or_else(|| invalid("无效 COM 口"))
+}
+
+fn parse_offset(offset: &str) -> io::Result<u32> {
+    offset
+        .to_ascii_lowercase()
+        .strip_prefix("0x")
+        .and_then(|value| u32::from_str_radix(value, 16).ok())
+        .filter(|value| value % 4096 == 0)
+        .ok_or_else(|| invalid("请填写 4 KiB 对齐的十六进制地址"))
+}
+
+fn physical_ports() -> io::Result<Vec<SerialPortInfo>> {
+    serialport::available_ports().map_err(io::Error::other)
+}
+
+fn mac_of(info: &SerialPortInfo) -> Option<String> {
+    let SerialPortType::UsbPort(usb) = &info.port_type else {
+        return None;
+    };
+    if usb.vid != 0x303a {
+        return None;
+    }
+    let serial = usb.serial_number.as_deref()?;
+    let compact = serial.replace([':', '-'], "").to_ascii_uppercase();
+    if compact.len() != 12 || !compact.bytes().all(|value| value.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(
+        (0..12)
+            .step_by(2)
+            .map(|index| &compact[index..index + 2])
+            .collect::<Vec<_>>()
+            .join(":"),
+    )
+}
+
+fn matches_mac(port: &str, mac: &str) -> io::Result<bool> {
+    Ok(physical_ports()?.iter().any(|item| {
+        item.port_name.eq_ignore_ascii_case(port)
+            && mac_of(item).is_some_and(|actual| actual == mac)
+    }))
+}
+
+fn python() -> io::Result<PathBuf> {
+    if let Some(path) = env::var_os("JIMI_STUDIO_PYTHON").map(PathBuf::from) {
+        return path
+            .is_file()
+            .then_some(path)
+            .ok_or_else(|| invalid("JIMI_STUDIO_PYTHON 不存在"));
+    }
+    let tools = env::var_os("IDF_TOOLS_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Espressif\tools"));
+    let configured = env::var_os("IDF_PYTHON_ENV_PATH")
+        .map(|path| PathBuf::from(path).join("Scripts/python.exe"));
+    if let Some(path) = configured.filter(|path| path.is_file()) {
+        return Ok(path);
+    }
+    [tools.join("python"), tools.join("tools/python")]
+        .into_iter()
+        .find_map(|directory| {
+            fs::read_dir(directory)
+                .ok()?
+                .filter_map(Result::ok)
+                .map(|item| item.path().join("venv/Scripts/python.exe"))
+                .filter(|path| path.is_file())
+                .max()
+        })
+        .ok_or_else(|| {
+            invalid(
+                "未找到 ESP-IDF Python，请用 JIMI_STUDIO_PYTHON 指向含 esptool 4.x 的 python.exe",
+            )
+        })
+}
+
+pub(crate) fn json_response(status: u16, data: Value) -> Response<Vec<u8>> {
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "application/json; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .body(serde_json::to_vec(&data).unwrap())
+        .unwrap()
+}
+
+impl Backend {
+    pub fn new(startup_port: Option<String>) -> io::Result<Self> {
+        let settings = storage::settings_path().ok_or_else(|| invalid("请从非 C 盘运行芯工坊"))?;
+        let state_dir = settings.parent().unwrap().to_path_buf();
+        storage::prepare_directory(&state_dir)?;
+        let root = storage::default_log_root(Some(&settings));
+        storage::prepare_directory(&root)?;
+        let backend = Self {
+            root: Arc::new(Mutex::new(root)),
+            downloads: Arc::new(Mutex::new(storage::configured_directory(
+                &state_dir.join(storage::DOWNLOAD_CONFIG),
+                "downloads",
+            ))),
+            state_dir,
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            baud: Arc::new(Mutex::new(BTreeMap::new())),
+            agent_target: Arc::new(Mutex::new(None)),
+            job: Arc::new(Mutex::new(json!({ "phase": "idle" }))),
+            startup_port,
+        };
+        if let Some(port) = &backend.startup_port {
+            backend.connect(port, None)?;
+        }
+        Ok(backend)
+    }
+
+    pub fn busy(&self) -> bool {
+        matches!(
+            self.job.lock().unwrap()["phase"].as_str(),
+            Some("prepare" | "writing" | "restore")
+        )
+    }
+
+    fn connect(&self, port: &str, requested_baud: Option<u32>) -> io::Result<()> {
+        if !physical_ports()?
+            .iter()
+            .any(|item| item.port_name.eq_ignore_ascii_case(port))
+        {
+            return Err(invalid("串口当前未接入"));
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions
+            .get(port)
+            .filter(|session| session.view.lock().unwrap().status.is_active())
+        {
+            if requested_baud.is_some_and(|baud| baud != session.baud) {
+                return Err(invalid("切换波特率前请先断开串口"));
+            }
+            return Ok(());
+        }
+        let mut rates = self.baud.lock().unwrap();
+        let baud = requested_baud
+            .or_else(|| rates.get(port).copied())
+            .unwrap_or(115200);
+        if !(1200..=3_000_000).contains(&baud) {
+            return Err(invalid("无效的串口波特率"));
+        }
+        let session = Session::start(port.to_string(), baud, self.root.lock().unwrap().clone())?;
+        rates.insert(port.to_string(), baud);
+        sessions.insert(port.to_string(), session);
+        Ok(())
+    }
+
+    fn send_serial(&self, params: SendRequest) -> io::Result<Value> {
+        let port = port_name(&params.port)?;
+        if self.busy() && self.job.lock().unwrap()["port"] == port {
+            return Err(invalid("目标串口由烧录任务持有"));
+        }
+        let (bytes, label) = serial_payload(&params)?;
+        let length = bytes.len();
+        let receipt = {
+            let sessions = self.sessions.lock().unwrap();
+            let session = sessions.get(&port).ok_or_else(|| invalid("串口尚未连接"))?;
+            let same_session = session
+                .view
+                .lock()
+                .unwrap()
+                .directory
+                .as_deref()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == params.session.as_str());
+            if !same_session {
+                return Err(invalid("串口会话已变化，发送已停止"));
+            }
+            session.send(bytes, label)?
+        };
+        receipt
+            .recv()
+            .map_err(|_| invalid("串口在发送前已断开"))??;
+        Ok(json!({"bytes": length}))
+    }
+
+    fn state(&self) -> io::Result<Value> {
+        let ports = physical_ports()?;
+        let sessions = self.sessions.lock().unwrap();
+        let mut names: Vec<_> = ports
+            .iter()
+            .map(|item| item.port_name.clone())
+            .chain(sessions.keys().cloned())
+            .collect();
+        names.sort();
+        names.dedup();
+        let devices: Vec<_> = names.iter().map(|name| {
+            let physical = ports.iter().find(|item| &item.port_name == name);
+            let session = sessions.get(name).map(|session| session.view.lock().unwrap());
+            let (status, error) = match session.as_ref().map(|view| &view.status) {
+                Some(Status::Monitoring) => ("monitoring", None),
+                Some(Status::Connecting) => ("connecting", None),
+                Some(Status::Stopping) => ("stopping", None),
+                Some(Status::Failed(error)) => ("failed", Some(error.as_str())),
+                _ => ("idle", None),
+            };
+            json!({
+                "id": name, "present": physical.is_some(), "mac": physical.and_then(mac_of),
+                "status": status, "error": error, "baud": sessions.get(name).map(|session| session.baud).unwrap_or(115200),
+                "openIssue": session.as_ref().and_then(|view| view.open_issue),
+                "resetting": session.as_ref().is_some_and(|view| view.resetting),
+                "resetMessage": session.as_ref().and_then(|view| view.reset_message.as_deref()),
+                "file": session.as_ref().and_then(|view| view.directory.as_ref()).map(|directory| directory.join("serial.jsonl")),
+                "session": session.as_ref().and_then(|view| view.directory.as_ref()).and_then(|directory| directory.file_name()).map(|part| part.to_string_lossy()),
+                "seq": session.as_ref().map(|view| view.seq).unwrap_or(0),
+            })
+        }).collect();
+        Ok(json!({
+            "devices": devices, "job": self.job.lock().unwrap().clone(),
+            "root": self.root.lock().unwrap().clone(), "startup": self.startup_port,
+        }))
+    }
+
+    fn logs(&self, params: PortRequest) -> Value {
+        let sessions = self.sessions.lock().unwrap();
+        let Some(session) = sessions.get(&params.port) else {
+            return json!({"lines": []});
+        };
+        let view = session.view.lock().unwrap();
+        let id = view
+            .directory
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|part| part.to_string_lossy())
+            .unwrap_or_default();
+        if params.cursor_only {
+            return json!({ "session": id, "seq": view.seq, "time": agent::timestamp() });
+        }
+        let after = if id == params.session {
+            params.after
+        } else {
+            0
+        };
+        let lines: Vec<_> = view.lines.iter().filter(|line| line.seq > after).collect();
+        json!({ "session": id, "lines": lines })
+    }
+
+    fn open_log_directory(&self, requested_port: &str) -> io::Result<()> {
+        let session_directory = if requested_port.is_empty() {
+            None
+        } else {
+            let port = port_name(requested_port)?;
+            self.sessions
+                .lock()
+                .unwrap()
+                .get(&port)
+                .and_then(|session| session.view.lock().unwrap().directory.clone())
+        };
+        let directory = session_directory.unwrap_or_else(|| self.root.lock().unwrap().clone());
+        crate::window::open_directory(&directory)
+    }
+
+    fn directory_settings(&self) -> Value {
+        json!({ "logs": self.root.lock().unwrap().clone(), "downloads": self.downloads.lock().unwrap().clone() })
+    }
+
+    fn directory(&self, kind: &DirectoryKind) -> (&Mutex<PathBuf>, &'static str) {
+        match kind {
+            DirectoryKind::Logs => (&self.root, storage::LOG_CONFIG),
+            DirectoryKind::Downloads => (&self.downloads, storage::DOWNLOAD_CONFIG),
+        }
+    }
+
+    fn save_setting_directory(&self, params: DirectoryRequest) -> io::Result<Value> {
+        let path = params.path.ok_or_else(|| invalid("请先选择文件夹"))?;
+        let (target, config) = self.directory(&params.kind);
+        let mut current = target.lock().unwrap();
+        storage::save_directory(Some(&self.state_dir.join(config)), &path)?;
+        *current = path;
+        drop(current);
+        Ok(self.directory_settings())
+    }
+
+    fn cleanup(&self, params: CleanupRequest, apply: bool) -> io::Result<Value> {
+        let root = self.root.lock().unwrap().clone();
+        if apply && params.root.as_ref() != Some(&root) {
+            return Err(invalid("日志位置已变更，请重新检查清理范围"));
+        }
+        let eligible = maintenance::old_sessions(&root, params.days)?;
+        if !apply {
+            let keys: Vec<_> = eligible.iter().map(|entry| &entry.key).collect();
+            let bytes: u64 = eligible.iter().map(|entry| entry.bytes).sum();
+            return Ok(json!({ "root": root, "entries": keys, "bytes": bytes }));
+        }
+        let requested: HashSet<_> = params.entries.into_iter().collect();
+        let mut removed = 0;
+        let mut failed = Vec::new();
+        for entry in eligible
+            .iter()
+            .filter(|entry| requested.contains(&entry.key))
+        {
+            match maintenance::delete_history(&root, entry) {
+                Ok(()) => removed += 1,
+                Err(error) => failed.push(json!({ "name": entry.key, "error": error.to_string() })),
+            }
+        }
+        Ok(
+            json!({ "removed": removed, "skipped": requested.len() - removed - failed.len(), "failed": failed }),
+        )
+    }
+
+    fn save_download(&self, request: DownloadRequest) -> io::Result<Value> {
+        let directory = self.downloads.lock().unwrap().clone();
+        let path = match request {
+            DownloadRequest::Skill => maintenance::save_artifact(
+                &directory,
+                "jimi-studio.zip",
+                studio_http::SKILL_PATH,
+                None,
+            )?,
+            DownloadRequest::Firmware { id } => {
+                let metadata: Value = serde_json::from_slice(&Self::download(&id, "")?)?;
+                let filename = maintenance::firmware_filename(
+                    metadata["name"].as_str().unwrap_or(""),
+                    metadata["originalName"].as_str().unwrap_or(""),
+                    &id,
+                );
+                maintenance::save_artifact(
+                    &directory,
+                    &filename,
+                    &format!("/studio/api/firmwares/{id}/download"),
+                    metadata["size"].as_u64().filter(|size| *size > 0),
+                )?
+            }
+        };
+        Ok(json!({ "path": path }))
+    }
+
+    fn image_dir(&self) -> io::Result<PathBuf> {
+        let directory = self.state_dir.join("staging");
+        storage::prepare_directory(&directory)?;
+        Ok(directory)
+    }
+
+    fn stage_image(&self, suffix: &str, data: &[u8]) -> io::Result<String> {
+        use std::io::Write;
+        if !matches!(suffix, "bin" | "zip") || data.is_empty() || data.len() > MAX_IMAGE {
+            return Err(invalid("请选择非空的 BIN 或 ZIP，最大 50 MiB"));
+        }
+        let directory = self.image_dir()?;
+        let id = format!(
+            "image-{}.{suffix}",
+            Local::now().format("%Y%m%d-%H%M%S-%9f")
+        );
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(directory.join(&id))?
+            .write_all(data)?;
+        Ok(id)
+    }
+
+    pub fn picked_image(&self, selection: io::Result<Option<PathBuf>>) -> Response<Vec<u8>> {
+        use std::io::Read;
+
+        let result = (|| -> io::Result<Value> {
+            let Some(path) = selection? else {
+                return Ok(json!({ "cancelled": true }));
+            };
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("固件");
+            let suffix = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let mut data = Vec::new();
+            let file = fs::File::open(&path)?;
+            let modified_at = file
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .map(|time| chrono::DateTime::<Local>::from(time).to_rfc3339());
+            file.take(MAX_IMAGE as u64 + 1).read_to_end(&mut data)?;
+            Ok(
+                json!({ "name": name, "size": data.len(), "modifiedAt": modified_at, "image": self.stage_image(&suffix, &data)? }),
+            )
+        })();
+        match result {
+            Ok(data) => json_response(200, data),
+            Err(error) => json_response(400, json!({ "error": error.to_string() })),
+        }
+    }
+
+    fn staged_image(&self, id: &str) -> io::Result<(PathBuf, u64)> {
+        if !id.starts_with("image-")
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b))
+            || !matches!(id.rsplit('.').next(), Some("bin" | "zip"))
+        {
+            return Err(invalid("请选择有效的本地固件"));
+        }
+        let file = self.image_dir()?.join(id);
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_IMAGE as u64 {
+            return Err(invalid("本地固件无效"));
+        }
+        Ok((file, metadata.len()))
+    }
+
+    fn staged_parts(&self, parts: &[FlashPart]) -> io::Result<Vec<Value>> {
+        if !(2..=64).contains(&parts.len()) {
+            return Err(invalid("请添加 2 到 64 个 BIN 分段"));
+        }
+        let mut files = Vec::with_capacity(parts.len());
+        for part in parts {
+            let address = parse_offset(&part.offset)?;
+            let (path, size) = self.staged_image(&part.image)?;
+            if path.extension().and_then(|value| value.to_str()) != Some("bin") {
+                return Err(invalid("手动分段只接受 BIN 文件"));
+            }
+            files.push((u64::from(address), path, size));
+        }
+        files.sort_by_key(|(address, _, _)| *address);
+        let mut end = 0;
+        let mut total = 0;
+        for (address, _, size) in &files {
+            if *address < end {
+                return Err(invalid("固件分段的擦除范围重叠"));
+            }
+            end = *address + size.div_ceil(4096) * 4096;
+            total += size;
+            if end > 1 << 32 || total > MAX_IMAGE as u64 {
+                return Err(invalid("分段地址超出范围，或总大小超过 50 MiB"));
+            }
+        }
+        Ok(files
+            .into_iter()
+            .map(|(address, path, size)| json!({"offset": address, "image": path, "size": size}))
+            .collect())
+    }
+
+    fn job_update(&self, phase: &str, port: &str, message: String) {
+        let mut job = self.job.lock().unwrap();
+        job["phase"] = json!(phase);
+        job["port"] = json!(port);
+        job["message"] = json!(message);
+    }
+
+    fn start_flash(&self, mut params: FlashRequest) -> io::Result<Value> {
+        params.port = port_name(&params.port)?;
+        params.mac = params.mac.to_ascii_uppercase();
+        if !matches_mac(&params.port, &params.mac)? {
+            return Err(invalid("当前串口无法确认 Base MAC"));
+        }
+        let python = python()?;
+        let id = {
+            let mut job = self.job.lock().unwrap();
+            if matches!(
+                job["phase"].as_str(),
+                Some("prepare" | "writing" | "restore")
+            ) {
+                return Err(invalid("已有烧录正在进行"));
+            }
+            let id = job["id"].as_u64().unwrap_or(0) + 1;
+            *job = json!({ "id": id, "phase": "prepare", "port": params.port, "mac": params.mac, "verified": false, "message": "正在准备固件" });
+            id
+        };
+        let worker = self.clone();
+        thread::spawn(move || {
+            let port = params.port.clone();
+            match worker.flash(params, &python) {
+                Ok(()) => worker.job_update(
+                    "complete",
+                    &port,
+                    format!("烧录和校验已完成，已恢复 {port} 监控"),
+                ),
+                Err(error) => worker.job_update("failed", &port, error.to_string()),
+            }
+        });
+        Ok(json!({ "id": id }))
+    }
+
+    fn agent_grant(&self, input: Value) -> io::Result<Value> {
+        let mut grant = self.agent_target.lock().unwrap();
+        if input["revoke"] == true {
+            *grant = None;
+        } else {
+            let identity: AgentTarget = serde_json::from_value(input)?;
+            let port = port_name(&identity.port)?;
+            let mac = identity.mac.to_ascii_uppercase();
+            if !matches_mac(&port, &mac)? {
+                return Err(invalid("目标设备身份已变化，未授权"));
+            }
+            *grant = Some((port, mac));
+        }
+        Ok(json!({"target": *grant}))
+    }
+
+    pub fn agent_call(&self, request: Value) -> io::Result<Value> {
+        let args = request["arguments"].clone();
+        match request["tool"].as_str() {
+            Some("devices_list") => {
+                let mut state = self.state()?;
+                state["authorized_target"] = json!(*self.agent_target.lock().unwrap());
+                Ok(state)
+            }
+            Some("firmware_import") => {
+                let path: PathBuf = serde_json::from_value(args["path"].clone())?;
+                if !path.is_absolute() {
+                    return Err(invalid("请填写本机固件绝对路径"));
+                }
+                let suffix = path
+                    .extension()
+                    .and_then(|part| part.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !matches!(suffix.as_str(), "zip" | "bin") {
+                    return Err(invalid("固件格式必须为 BIN 或 ZIP"));
+                }
+                let file = fs::File::open(&path)?;
+                if !file.metadata()?.is_file() {
+                    return Err(invalid("路径须指向实际固件文件"));
+                }
+                let mut data = Vec::new();
+                file.take(MAX_IMAGE as u64 + 1).read_to_end(&mut data)?;
+                Ok(json!({
+                    "image": self.stage_image(&suffix, &data)?,
+                    "size": data.len(),
+                    "name": path.file_name().map(|part| part.to_string_lossy()),
+                }))
+            }
+            Some("flash_start") => {
+                let params: FlashRequest = serde_json::from_value(args)?;
+                if !params.firmware.is_empty()
+                    || (params.image.is_empty() && params.parts.is_empty())
+                {
+                    return Err(invalid("请先导入本机固件"));
+                }
+                {
+                    let grant = self.agent_target.lock().unwrap();
+                    let authorized = grant.as_ref().is_some_and(|(port, mac)| {
+                        port.eq_ignore_ascii_case(&params.port)
+                            && mac.eq_ignore_ascii_case(&params.mac)
+                    });
+                    if !authorized {
+                        return Err(invalid("请先在桌面端为这台设备授权 Agent 烧录"));
+                    }
+                }
+                self.start_flash(params)
+            }
+            Some("flash_status") => {
+                let status = self.job.lock().unwrap();
+                if args["id"].as_u64().is_none() || status["id"] != args["id"] {
+                    return Err(invalid("本机没有该烧录任务"));
+                }
+                Ok(status.clone())
+            }
+            Some("logs_position") => {
+                let port = port_name(args["port"].as_str().unwrap_or_default())?;
+                let state = self.state()?;
+                state["devices"]
+                    .as_array()
+                    .and_then(|devices| devices.iter().find(|device| device["id"] == port))
+                    .cloned()
+                    .ok_or_else(|| invalid("本机没有该串口"))
+            }
+            _ => Err(invalid("未知 Agent 工具")),
+        }
+    }
+
+    fn run_flash_worker(&self, port: &str, python: &Path, config: &Path) -> io::Result<()> {
+        let reports = self.state_dir.join("flash-reports");
+        storage::prepare_directory(&reports)?;
+        let report_path = reports.join(format!(
+            "{}-{}.log",
+            port,
+            Local::now().format("%Y%m%d-%H%M%S-%9f")
+        ));
+        let mut report = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&report_path)?;
+        self.job.lock().unwrap()["report"] = json!(report_path);
+        let mut child = Command::new(python)
+            .args(["-u", "-X", "utf8", "-c", include_str!("flash_worker.py")])
+            .arg(config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(0x08000000)
+            .spawn()?;
+        let mut stderr = child.stderr.take().unwrap();
+        let errors = thread::spawn(move || {
+            let mut content = Vec::new();
+            let _ = stderr.read_to_end(&mut content);
+            content
+        });
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut bytes = Vec::new();
+        let mut completed = false;
+        let mut last = String::new();
+        let mut report_error = None;
+        loop {
+            bytes.clear();
+            match stdout.read_until(b'\n', &mut bytes) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => {
+                    report_error = Some(error);
+                    break;
+                }
+            }
+            if let Err(error) = report.write_all(&bytes) {
+                report_error = Some(error);
+            }
+            let line = String::from_utf8_lossy(&bytes);
+            for part in line
+                .split(['\r', '\n'])
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+            {
+                if part == "Flash 校验通过" {
+                    self.job.lock().unwrap()["verified"] = json!(true);
+                }
+                completed |= part == "校验通过，设备已复位";
+                if part.starts_with("正在")
+                    || part.starts_with("开始")
+                    || part.starts_with("已核对")
+                    || part.starts_with("Writing at")
+                {
+                    self.job_update("writing", port, part.into());
+                }
+                last = part.into();
+            }
+        }
+        drop(stdout);
+        let exit = child.wait()?;
+        let errors = errors.join().unwrap_or_default();
+        if let Err(error) = report.write_all(&errors) {
+            report_error = Some(error);
+        }
+        if !exit.success() {
+            let stderr = String::from_utf8_lossy(&errors);
+            return Err(invalid(if last.starts_with("烧录停止") {
+                last
+            } else {
+                stderr
+                    .lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or(if last.is_empty() {
+                        "烧录进程失败"
+                    } else {
+                        &last
+                    })
+                    .to_owned()
+            }));
+        }
+        if !completed {
+            return Err(invalid("烧录结果缺少读回验证"));
+        }
+        if let Some(error) = report_error {
+            self.job.lock().unwrap()["report_warning"] = json!(error.to_string());
+        }
+        Ok(())
+    }
+
+    fn restore_monitor(&self, port: &str, mac: &str) -> io::Result<String> {
+        for _ in 0..24 {
+            thread::sleep(Duration::from_millis(125));
+            if matches_mac(port, mac)? {
+                self.connect(port, None)?;
+                for _ in 0..20 {
+                    thread::sleep(Duration::from_millis(100));
+                    let sessions = self.sessions.lock().unwrap();
+                    if let Some(session) = sessions.get(port) {
+                        let view = session.view.lock().unwrap();
+                        if view.status == Status::Monitoring {
+                            if let Some(id) = view.directory.as_deref().and_then(Path::file_name) {
+                                return Ok(id.to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        Err(invalid("没有恢复原设备的串口监控"))
+    }
+
+    fn download(id: &str, suffix: &str) -> io::Result<Vec<u8>> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        {
+            return Err(invalid("无效固件 ID"));
+        }
+        let request = Request::builder()
+            .uri(format!("/studio/api/firmwares/{id}{suffix}"))
+            .body(Vec::new())
+            .unwrap();
+        let response = studio_http::api(request);
+        if !response.status().is_success() {
+            return Err(invalid(format!("固件服务 HTTP {}", response.status())));
+        }
+        Ok(response.into_body())
+    }
+
+    fn flash(&self, params: FlashRequest, python: &Path) -> io::Result<()> {
+        let port = &params.port;
+        let (image, offset, mode, sha, parts) = if !params.parts.is_empty() {
+            if !params.image.is_empty() || !params.firmware.is_empty() {
+                return Err(invalid("一次烧录只能选择一种固件来源"));
+            }
+            (
+                None,
+                String::new(),
+                String::new(),
+                String::new(),
+                self.staged_parts(&params.parts)?,
+            )
+        } else if params.firmware.is_empty() {
+            let (file, _) = self.staged_image(&params.image)?;
+            (
+                Some(file),
+                params.offset,
+                String::new(),
+                String::new(),
+                Vec::new(),
+            )
+        } else {
+            let metadata: Value = serde_json::from_slice(&Self::download(&params.firmware, "")?)?;
+            let sha = metadata["sha256"]
+                .as_str()
+                .ok_or_else(|| invalid("云固件缺少 SHA-256"))?;
+            if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid("云固件 SHA-256 格式有误"));
+            }
+            let mode = metadata["mode"].as_str().unwrap_or("");
+            let offset = metadata["offset"].as_str().unwrap_or("0x0");
+            let suffix = if mode == "多段"
+                || metadata["originalName"]
+                    .as_str()
+                    .is_some_and(|name| name.to_ascii_lowercase().ends_with(".zip"))
+            {
+                "zip"
+            } else {
+                "bin"
+            };
+            let bytes = Self::download(&params.firmware, "/download")?;
+            (
+                Some(self.image_dir()?.join(self.stage_image(suffix, &bytes)?)),
+                offset.to_string(),
+                mode.to_string(),
+                sha.to_string(),
+                Vec::new(),
+            )
+        };
+        if image
+            .as_ref()
+            .and_then(|file| file.extension())
+            .and_then(|value| value.to_str())
+            == Some("bin")
+        {
+            parse_offset(&offset)?;
+        }
+        if !matches_mac(port, &params.mac)? {
+            return Err(invalid("串口身份已变化，未写入"));
+        }
+        let config = self.image_dir()?.join(format!(
+            "job-{}.json",
+            Local::now().format("%Y%m%d-%H%M%S-%9f")
+        ));
+        fs::write(
+            &config,
+            serde_json::to_vec(&json!({
+                "port": port, "mac": params.mac, "image": image, "offset": offset, "mode": mode, "sha256": sha, "parts": parts,
+            }))?,
+        )?;
+        let previous_session = self.sessions.lock().unwrap().remove(port);
+        let was_monitoring = previous_session
+            .as_ref()
+            .is_some_and(|session| session.view.lock().unwrap().status == Status::Monitoring);
+        drop(previous_session);
+        self.job_update("writing", port, "正在读取目标 Base MAC".into());
+        let result = self.run_flash_worker(port, python, &config);
+        let _ = fs::remove_file(&config);
+        if result.is_ok() || was_monitoring {
+            self.job_update("restore", port, "正在尝试恢复同一设备的串口监控".into());
+            match self.restore_monitor(port, &params.mac) {
+                Ok(session) => self.job.lock().unwrap()["session"] = json!(session),
+                Err(error) if result.is_ok() => {
+                    return Err(invalid(format!(
+                        "写入和校验已完成，但{error}。可单独恢复监控。"
+                    )))
+                }
+                Err(_) => {}
+            }
+        }
+        result
+    }
+
+    pub fn handle(&self, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
+        let result: io::Result<Value> = (|| match (request.method().as_str(), request.uri().path())
+        {
+            ("GET", "/desktop/state") => self.state(),
+            ("GET", "/desktop/update") => crate::update::check(),
+            ("POST", "/desktop/update/open") => {
+                let input: Value = serde_json::from_slice(request.body())?;
+                crate::update::open(input["tag"].as_str().unwrap_or_default())?;
+                Ok(json!({"ok":true}))
+            }
+            ("GET", "/desktop/settings") => Ok(self.directory_settings()),
+            ("POST", "/desktop/settings") => {
+                self.save_setting_directory(serde_json::from_slice(request.body())?)
+            }
+            ("POST", "/desktop/open-directory") => {
+                let params: DirectoryRequest = serde_json::from_slice(request.body())?;
+                let path = self.directory(&params.kind).0.lock().unwrap().clone();
+                storage::prepare_directory(&path)?;
+                crate::window::open_directory(&path)?;
+                Ok(json!({ "ok": true }))
+            }
+            ("POST", "/desktop/cleanup-preview" | "/desktop/cleanup-logs") => self.cleanup(
+                serde_json::from_slice(request.body())?,
+                request.uri().path() == "/desktop/cleanup-logs",
+            ),
+            ("POST", "/desktop/download") => {
+                self.save_download(serde_json::from_slice(request.body())?)
+            }
+            ("POST", "/desktop/logs") => Ok(self.logs(serde_json::from_slice(request.body())?)),
+            ("POST", "/desktop/send") => self.send_serial(serde_json::from_slice(request.body())?),
+            ("POST", "/desktop/open-log-directory") => {
+                let params: PortRequest = serde_json::from_slice(request.body())?;
+                self.open_log_directory(&params.port)?;
+                Ok(json!({ "ok": true }))
+            }
+            ("POST", "/desktop/flash") => self.start_flash(serde_json::from_slice(request.body())?),
+            ("POST", "/desktop/restore-monitor") => {
+                if self.busy() {
+                    return Err(invalid("烧录还未结束"));
+                }
+                let identity: AgentTarget = serde_json::from_slice(request.body())?;
+                let port = port_name(&identity.port)?;
+                let session = self.restore_monitor(&port, &identity.mac.to_ascii_uppercase())?;
+                Ok(json!({"session":session}))
+            }
+            ("GET", "/desktop/agent-grant") => {
+                Ok(json!({"target": *self.agent_target.lock().unwrap()}))
+            }
+            ("POST", "/desktop/agent-grant") => {
+                self.agent_grant(serde_json::from_slice(request.body())?)
+            }
+            ("POST", "/desktop/flash-reports") => {
+                let reports = self.state_dir.join("flash-reports");
+                storage::prepare_directory(&reports)?;
+                crate::window::open_directory(&reports)?;
+                Ok(json!({"ok":true}))
+            }
+            ("POST", "/desktop/stage") => {
+                let suffix = request
+                    .headers()
+                    .get("X-Image-Suffix")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("");
+                Ok(json!({ "image": self.stage_image(suffix, request.body())? }))
+            }
+            ("POST", "/desktop/connect" | "/desktop/disconnect" | "/desktop/reset") => {
+                let params: PortRequest = serde_json::from_slice(request.body())?;
+                let port = port_name(&params.port)?;
+                if self.busy() && self.job.lock().unwrap()["port"] == port {
+                    return Err(invalid("目标串口由烧录任务持有"));
+                }
+                if request.uri().path() == "/desktop/connect" {
+                    self.connect(&port, params.baud)?;
+                } else {
+                    let sessions = self.sessions.lock().unwrap();
+                    let session = sessions.get(&port).ok_or_else(|| invalid("串口尚未连接"))?;
+                    if request.uri().path() == "/desktop/reset" {
+                        session.reset()?;
+                    } else {
+                        session.stop();
+                    }
+                }
+                Ok(json!({"ok": true}))
+            }
+            _ => Err(invalid("未知桌面接口")),
+        })();
+        match result {
+            Ok(data) => json_response(200, data),
+            Err(error) => json_response(400, json!({ "error": error.to_string() })),
+        }
+    }
+}

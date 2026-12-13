@@ -49,6 +49,15 @@ struct PortRequest {
 }
 
 #[derive(Deserialize)]
+struct LogSearchRequest {
+    port: String,
+    session: String,
+    query: String,
+    offset: u64,
+    through: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct SendRequest {
     port: String,
     session: String,
@@ -429,6 +438,36 @@ impl Backend {
         };
         let lines: Vec<_> = view.lines.iter().filter(|line| line.seq > after).collect();
         json!({ "session": id, "lines": lines })
+    }
+
+    fn search_logs(&self, params: LogSearchRequest) -> io::Result<Value> {
+        let port = port_name(&params.port)?;
+        let (directory, latest) = {
+            let sessions = self.sessions.lock().unwrap();
+            let session = sessions
+                .get(&port)
+                .ok_or_else(|| invalid("这台设备还没有日志会话"))?;
+            let view = session.view.lock().unwrap();
+            let directory = view
+                .directory
+                .as_ref()
+                .filter(|path| {
+                    path.file_name().and_then(|name| name.to_str()) == Some(params.session.as_str())
+                })
+                .ok_or_else(|| invalid("会话已变化，请重新打开搜索"))?;
+            (directory.clone(), view.seq)
+        };
+        let query = params.query.trim();
+        if query.chars().count() > 256 {
+            return Err(invalid("搜索内容不能超过 256 个字符"));
+        }
+        let through = params.through.unwrap_or(latest).min(latest);
+        let file = fs::File::open(directory.join("serial.jsonl"))?;
+        let page =
+            crate::capture::search_log(&mut BufReader::new(file), query, params.offset, through)?;
+        Ok(
+            json!({"session": params.session, "through": through, "lines": page.lines, "next": page.next}),
+        )
     }
 
     fn open_log_directory(&self, requested_port: &str) -> io::Result<()> {
@@ -1011,6 +1050,9 @@ impl Backend {
                 self.save_download(serde_json::from_slice(request.body())?)
             }
             ("POST", "/desktop/logs") => Ok(self.logs(serde_json::from_slice(request.body())?)),
+            ("POST", "/desktop/search-logs") => {
+                self.search_logs(serde_json::from_slice(request.body())?)
+            }
             ("POST", "/desktop/send") => self.send_serial(serde_json::from_slice(request.body())?),
             ("POST", "/desktop/open-log-directory") => {
                 let params: PortRequest = serde_json::from_slice(request.body())?;

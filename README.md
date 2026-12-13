@@ -30,7 +30,9 @@
 
 「清除日志」只清选中会话的显示。串口继续采集，已有日志仍可通过 Agent 或日志位置读取。「设置」中的历史日志清理按最后写入时间筛选，确认后删除匹配的历史会话，跳过正在采集的会话。
 
-在监控页选择设备，点击「给 Agent 看」并复制给本机 Agent。内容带有所选会话的确切文件路径。启用双设备对照时，还会附上第二个会话的路径。
+在监控页打开「筛选」，可快速筛选当前显示。点「搜索本次会话」可从磁盘分页查完整日志，输入 `#序号` 可定位到某条记录，留空可浏览。每次搜索固定到当时的最新序号，重新搜索可包括新增记录。
+
+在监控页选择设备，点击「给 Agent 看」并复制给本机 Agent。内容带有所选会话的确切文件路径和序号范围。清屏后默认从清屏分界的下一条开始，平时默认选最近 60 条。范围可手动修改，双设备对照可分别设置两份日志的范围。
 
 从「API 文档 → 复制给 Agent」可复制一段带 [桌面端 Skill 链接](.agents/skills/jimi-studio-desktop/SKILL.md) 的提示词，粘贴后即可让 Agent 在线读取使用说明。
 
@@ -43,9 +45,10 @@ Agent 可使用同次构建生成的 `jimi-serial-logs.exe` 查看会话和读�
 .\jimi-serial-logs.exe --port COM12 --tail 30
 .\jimi-serial-logs.exe 'E:\设备日志\COM12\会话目录' --tail 30
 .\jimi-serial-logs.exe 'E:\设备日志\COM12\会话目录' --after 30
+.\jimi-serial-logs.exe 'E:\设备日志\COM12\会话目录' --after 30 --through 80
 .\jimi-serial-logs.exe 'E:\设备日志\COM12\会话目录' --after 30 --follow
 ```
 
-续读时将 `session_id` 和最后一个 `seq` 一起保存。不同会话的序号各自从 1 开始。`--after` 不包含已读的那一条，`--follow` 留在当前文件，按 Ctrl+C 结束。旧版没有会话元数据的日志仍可通过文件路径读取。
+续读时将 `session_id` 和最后一个 `seq` 一起保存。不同会话的序号各自从 1 开始。`--after` 不包含已读的那一条，`--through` 包含最后一个指定序号。`--follow` 留在当前文件，按 Ctrl+C 结束。旧版没有会话元数据的日志仍可通过文件路径读取。
 
 维护者可在构建成功后运行 `.\package.ps1` 生成版本化 Windows ZIP 和 SHA-256 文件。在有 NSIS 的 Windows 环境传入 `-MakeNsis makensis` 可同时生成安装包和校验文件。打包只收集程序、界面和必需资源。

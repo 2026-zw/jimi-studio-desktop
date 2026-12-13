@@ -146,6 +146,8 @@ function setup() {
   const drawer = ref('');
   const question = ref('');
   const copyStatus = ref('');
+  const agentRanges = ref([]);
+  const logSearch = ref(null);
   const agentGuideCopy = ref('');
   const pathDevice = ref('COM12');
   const toolSearch = ref('');
@@ -170,21 +172,31 @@ function setup() {
   const pathFor = (id) => isDesktop ? devices.value.find((item) => item.id === id)?.file ?? ''
     : 'E:\\设备联调\\串口日志\\' + id + '\\当前会话\\serial.jsonl';
   const drawerPath = computed(() => pathFor(pathDevice.value));
-  const agentPrompt = computed(() => {
-    const primary = '请查看「' + selected.value.name + '」（' + selectedId.value + '）的当前会话。\n'
-      + '日志文件 ' + pathFor(selectedId.value);
-    const counterpart = compareDevice.value
-      ? '\n\n对照设备「' + compareDevice.value.name + '」（' + compareDevice.value.id + '）\n'
-        + '日志文件 ' + pathFor(compareDevice.value.id)
-      : '';
-    return primary + counterpart + '\n\n' + question.value;
-  });
+  function validAgentRange(range) {
+    return Number.isSafeInteger(range.from) && Number.isSafeInteger(range.to)
+      && range.from >= 1 && range.from <= range.to && range.to <= range.latest;
+  }
+  const chosenAgentRanges = computed(() => agentRanges.value.filter((range) => range.include));
+  const agentCanCopy = computed(() => chosenAgentRanges.value.length > 0 && chosenAgentRanges.value.every(validAgentRange));
+  const agentPrompt = computed(() => agentCanCopy.value
+    ? [
+      '请按各设备的文件和序号范围读取日志。序号只在同一文件内有效。',
+      ...chosenAgentRanges.value.map((range) => [
+        '设备 ' + range.port + ' · 会话 ' + range.session,
+        '日志文件 ' + range.path,
+        '范围 #' + range.from + ' 到 #' + range.to + '（含首尾）。使用 jimi-serial-logs：--after '
+          + (range.from - 1) + ' --through ' + range.to,
+      ].join('\n')),
+      question.value,
+    ].join('\n\n')
+    : '');
   const drawerTitle = computed(() => ({
-    devices: '全部设备', compare: '选择对照设备', agent: '给 Agent 看', path: '日志位置',
+    devices: '全部设备', compare: '选择对照设备', agent: '给 Agent 看', path: '日志位置', 'log-search': '搜索本次会话',
   })[drawer.value]);
   const drawerDescription = computed(() => ({
     devices: '切换设备时，其他会话继续采集。', compare: '选择要在第二栏显示的设备。',
-    agent: '选择的设备已填好。把复制的内容粘贴到本机 Agent 对话里。',
+    agent: '确认各设备的日志范围，再把复制的内容粘贴到本机 Agent 对话里。',
+    'log-search': logSearch.value ? logSearch.value.port + ' · ' + logSearch.value.session : '',
     path: isDesktop ? '当前设备的会话文件。' : '当前设备的会话文件。以下是预览路径。',
   })[drawer.value]);
   const searchedTools = computed(() => (
@@ -528,6 +540,44 @@ function setup() {
     else nextTick(() => document.getElementById('log-filter-' + device.id)?.focus());
   }
 
+  function openLogSearch(device) {
+    if (!isDesktop || !device.session) return;
+    logSearch.value = {
+      port: device.id, session: device.session, input: device.search, query: '', offsets: [0],
+      lines: [], through: null, next: null, busy: false, error: '',
+    };
+    drawer.value = 'log-search';
+    searchSession();
+  }
+
+  async function searchSession(direction = 0) {
+    const search = logSearch.value;
+    if (!search || search.busy) return;
+    const offset = direction === 0 ? 0 : direction === 1 ? search.next : search.offsets.at(-2);
+    if (offset == null) return;
+    const query = direction === 0 ? search.input.trim() : search.query;
+    if (direction === 0) Object.assign(search, { offsets: [0], lines: [], through: null, next: null });
+    search.busy = true;
+    search.error = '';
+    try {
+      const result = await desktopCall('search-logs', {
+        port: search.port, session: search.session, query, offset,
+        through: direction === 0 ? null : search.through,
+      });
+      if (result.session !== search.session) throw new Error('会话已变化，请重新打开搜索。');
+      search.query = query;
+      search.lines = result.lines.map(displayLine);
+      search.through = result.through;
+      search.next = result.next;
+      if (direction === 1) search.offsets.push(offset);
+      if (direction === -1) search.offsets.pop();
+    } catch (error) {
+      search.error = error.message;
+    } finally {
+      search.busy = false;
+    }
+  }
+
   function filteredLines(device) {
     const term = device.search.trim().toLowerCase();
     return term ? device.lines.filter((line) => (
@@ -662,6 +712,14 @@ function setup() {
   }
 
   function openAgent() {
+    agentRanges.value = shownDevices.value.flatMap((device) => {
+      const path = pathFor(device.id);
+      if (!path) return [];
+      const latest = device.seq ?? device.lines.at(-1)?.seq ?? 0;
+      const from = device.clearedThrough ? device.clearedThrough + 1 : Math.max(1, latest - 59);
+      return [{ port: device.id, session: device.session ?? '预览会话', path, latest,
+        from, to: latest, include: from <= latest }];
+    });
     question.value = compareDevice.value
       ? '请对照这两台设备的日志，指出行为发生分歧的时间，并引用对应日志序号。'
       : '请帮我看刚才发生了什么。如果有异常，请引用时间和日志序号。';
@@ -679,6 +737,7 @@ function setup() {
   }
 
   async function copyAgent() {
+    if (!agentCanCopy.value) return;
     if (await copyText(agentPrompt.value)) {
       copyStatus.value = '已复制，可以粘贴到 Agent 对话。';
     } else {
@@ -732,7 +791,8 @@ function setup() {
   return {
     isDesktop, devices, pages, page, selectedId, compareId, compare, focusMode, readingMode, feedback, lastFlash, drawer, question,
     copyStatus, toolSearch, demoNotice, flashDevice, curl, selected, compareDevice, shownDevices,
-    pinnedDevices, currentPage, onlineCount, drawerPath, agentPrompt, drawerTitle, drawerDescription, searchedTools,
+    pinnedDevices, currentPage, onlineCount, drawerPath, agentPrompt, agentRanges, agentCanCopy, validAgentRange, drawerTitle, drawerDescription, searchedTools,
+    logSearch, openLogSearch, searchSession,
     selectPage, selectDevice, toggleCompare, closeDrawer, pickFromDrawer, toggleSearch, filteredLines, visibleReadingLines, onLogScroll, toggleLogFollow, unseenLogs, clearDisplayLogs, openFlash, chooseFlashPort,
     openAgent, copyAgent, copyAgentGuide, agentGuide, agentGuideCopy, copyLogs, copySelectedLogs, openPath, copyPath, demonstrate, resetDevice, exportLogs, connectionState, connectSelected, connectionHelp,
     ...flashFlow,

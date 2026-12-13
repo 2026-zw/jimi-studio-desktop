@@ -95,7 +95,7 @@ h1,h2,p { margin:0 }
 .session-heading strong { margin-right:7px; font-size:12px; font-weight:700; white-space:nowrap }
 .session-heading > div:first-child span { color:var(--muted); font-size:10px; white-space:nowrap }
 .session-heading .log-actions { gap:0; min-width:0; flex:0 1 auto; flex-wrap:wrap }
-.search-strip { display:flex; justify-content:flex-end; flex:none; padding:6px 9px; background:#eef0f3 }
+.search-strip { display:flex; justify-content:flex-end; align-items:center; flex-wrap:wrap; flex:none; gap:6px; padding:6px 9px; background:#eef0f3 }
 .log-find { display:flex; align-items:center; width:min(100%,335px); gap:7px; min-height:32px; padding:2px 6px 2px 10px; border-radius:8px; background:var(--paper); color:var(--muted) }
 .log-find:focus-within { background:#ededee }
 .log-find input { min-width:0; flex:1; padding:0; outline:none; background:transparent; color:var(--ink); font-size:var(--text-ui) }
@@ -156,6 +156,18 @@ h1,h2,p { margin:0 }
 .drawer-field { display:grid; gap:5px; margin-bottom:10px; font-size:11px; color:var(--muted) }
 .drawer-field textarea,.drawer .utility-form :is(input,select),.utility :is(input,textarea,select) { width:100%; border-radius:6px; padding:7px 8px; background:var(--surface); color:var(--ink); }
 .drawer-field textarea { resize:vertical }
+.log-search-drawer { width:min(720px,calc(100% - 24px)) }
+.log-search-form,.log-search-pagination { display:flex; flex-wrap:wrap; align-items:center; gap:8px }
+.log-search-form input { flex:1 1 200px; min-width:0; min-height:var(--control-height); padding:7px 10px; border-radius:8px; background:var(--surface) }
+.log-search-results { max-height:45vh; overflow:auto; margin-top:12px; padding:8px 10px; background:var(--surface); border-radius:8px }
+.log-search-pagination { margin-top:8px; color:var(--muted); font-size:var(--text-ui) }
+.log-search-pagination > span { margin-right:auto }
+.agent-range { min-width:0; border:0; background:var(--surface); border-radius:8px; margin:8px 0 12px; padding:9px 12px; font-size:var(--text-ui) }
+.agent-range legend { padding-inline:4px; color:var(--muted) }
+.agent-range > span { margin-left:10px; color:var(--muted) }
+.agent-range-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin-top:8px }
+.agent-range-fields label { display:grid; gap:4px }
+.agent-range-fields input { width:100%; min-width:0; padding:6px 8px; border-radius:6px; background:var(--paper) }
 .utility { position:relative; flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; width:min(100%,900px); align-self:center; padding:18px 25px 25px }
 .utility h1 { margin:12px 0 4px; font-size:29px; font-weight:700; letter-spacing:-.035em }
 .utility > p { color:var(--muted); font-size:12px }

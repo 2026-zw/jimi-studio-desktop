@@ -78,10 +78,11 @@
             <div v-if="item.searchOpen" class="search-strip">
               <div class="log-find">
                 <StudioIcon name="search" />
-                <input :id="'log-filter-' + item.id" v-model="item.search" placeholder="查找时间、序号或关键词" :aria-label="item.name + '日志筛选'" @keydown.esc="toggleSearch(item)">
+                <input :id="'log-filter-' + item.id" v-model="item.search" placeholder="筛选当前显示" :aria-label="item.name + '日志筛选'" @keydown.esc="toggleSearch(item)">
                 <span v-if="item.search.trim()" class="find-count" aria-live="polite">{{ visibleReadingLines(item).length }} 项</span>
                 <button class="text-action find-close" aria-label="关闭筛选" @click="toggleSearch(item)"><StudioIcon name="close" :size="16" /></button>
               </div>
+              <button v-if="isDesktop && item.session" class="text-action" type="button" @click="openLogSearch(item)"><StudioIcon name="search" />搜索本次会话</button>
             </div>
             <div class="raw-log" :class="{ 'log-empty-view': !visibleReadingLines(item).length }" :data-port="item.id" tabindex="0" @scroll.passive="onLogScroll(item, $event)" @copy="copySelectedLogs">
               <div class="raw-line" v-for="line in visibleReadingLines(item)" :key="line.seq" :data-level="line.level" :class="{ 'operation-line': line.tag === 'Flash' }">
@@ -612,7 +613,7 @@
     <DialogRoot :open="drawer !== ''" @update:open="closeDrawer">
       <DialogPortal>
         <DialogOverlay class="overlay" />
-        <DialogContent class="drawer">
+        <DialogContent class="drawer" :class="{ 'log-search-drawer': drawer === 'log-search' }">
           <div class="drawer-head">
             <DialogTitle>{{ drawerTitle }}</DialogTitle>
             <DialogClose class="text-action">关闭</DialogClose>
@@ -628,11 +629,39 @@
             </template>
             <p v-if="!devices.length" class="empty">未检测到串口。接入 USB 设备后，列表会自动更新。</p>
           </div>
+          <template v-else-if="drawer === 'log-search' && logSearch">
+            <form class="log-search-form" @submit.prevent="searchSession()">
+              <input v-model="logSearch.input" :disabled="logSearch.busy" maxlength="256" aria-label="搜索完整日志" placeholder="时间、#序号或关键词，留空浏览全部">
+              <button class="share-action" type="submit" :disabled="logSearch.busy">{{ logSearch.busy ? '搜索中…' : '搜索' }}</button>
+            </form>
+            <p v-if="logSearch.error" class="drawer-status" role="alert">{{ logSearch.error }}</p>
+            <div v-if="logSearch.lines.length" :key="logSearch.offsets.length" class="log-search-results" tabindex="0" aria-label="会话搜索结果" @copy="copySelectedLogs">
+              <div class="raw-line" v-for="line in logSearch.lines" :key="line.seq" :data-level="line.level">
+                <span>#{{ line.seq }}</span><time>{{ line.time }}</time><code><span class="log-prefix">{{ line.rawPrefix }}</span><span class="log-message">{{ line.message }}</span></code>
+              </div>
+            </div>
+            <p v-else-if="!logSearch.busy && !logSearch.error" class="drawer-status" role="status">本次会话中没有找到匹配的日志。</p>
+            <div v-if="logSearch.through !== null" class="log-search-pagination">
+              <span role="status">截至 #{{ logSearch.through }} · 第 {{ logSearch.offsets.length }} 页</span>
+              <button class="text-action" type="button" :disabled="logSearch.busy || logSearch.offsets.length === 1 || logSearch.input.trim() !== logSearch.query" @click="searchSession(-1)">上一页</button>
+              <button class="text-action" type="button" :disabled="logSearch.busy || logSearch.next === null || logSearch.input.trim() !== logSearch.query" @click="searchSession(1)">下一页</button>
+            </div>
+          </template>
           <template v-else-if="drawer === 'agent'">
-            <div class="drawer-session"><strong>{{ selected.name }}</strong><span>{{ selected.seq || selected.lines.at(-1)?.seq ? '最新 #' + (selected.seq || selected.lines.at(-1)?.seq) : '暂无日志' }}</span></div>
+            <fieldset v-for="range in agentRanges" :key="range.port" class="agent-range">
+              <legend>{{ range.port }} · {{ range.session }}</legend>
+              <label><input v-model="range.include" type="checkbox" :disabled="!range.latest"> 分享此设备</label>
+              <span>{{ range.latest ? '截至 #' + range.latest : '暂无日志' }}</span>
+              <div class="agent-range-fields">
+                <label>起始序号<input v-model.number="range.from" type="number" min="1" :max="range.latest" :disabled="!range.include"></label>
+                <label>结束序号<input v-model.number="range.to" type="number" min="1" :max="range.latest" :disabled="!range.include"></label>
+              </div>
+              <p v-if="range.include && !validAgentRange(range)" class="drawer-status" role="alert">请输入 1 至 {{ range.latest }} 之间的序号，起始序号须小于或等于结束序号。</p>
+              <p v-else-if="!range.include && range.latest && range.from > range.latest" class="drawer-status">清除显示后暂无新日志。勾选后可手动指定之前的范围。</p>
+            </fieldset>
             <label class="drawer-field">想让 Agent 看什么？<textarea v-model="question" rows="3"></textarea></label>
             <label class="drawer-field">将复制到对话的内容<textarea :value="agentPrompt" id="agent-prompt" rows="8" readonly></textarea></label>
-            <button class="share-action" @click="copyAgent"><StudioIcon name="copy" />复制给 Agent</button>
+            <button class="share-action" :disabled="!agentCanCopy" @click="copyAgent"><StudioIcon name="copy" />复制给 Agent</button>
             <div v-if="isDesktop" class="row-actions device-grant">
               <button v-if="agentGrant?.[0] === selected.id && agentGrant?.[1] === selected.mac" class="text-action" @click="setAgentGrant(true)">撤销 Agent 烧录授权</button>
               <button v-else class="text-action" :disabled="!selected.mac || !selected.present" @click="setAgentGrant()">授权 Agent 烧录此设备</button>

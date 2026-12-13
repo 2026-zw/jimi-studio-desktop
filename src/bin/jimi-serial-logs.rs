@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     env,
     fs::File,
-    io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
+    io::{self, BufReader, Seek, SeekFrom, Write},
     path::PathBuf,
     thread,
     time::Duration,
@@ -15,8 +15,8 @@ use jimi_serial_prototype::{
 use serde::Deserialize;
 
 const USAGE: &str = "jimi-serial-logs sessions [--root DIR]\n\
-     jimi-serial-logs --port COM12 [--root DIR] [--tail N | --after SEQ] [--follow]\n\
-     jimi-serial-logs <serial.jsonl 或会话目录> [--tail N | --after SEQ] [--follow]";
+     jimi-serial-logs --port COM12 [--root DIR] [--tail N | --after SEQ] [--follow | --through SEQ]\n\
+     jimi-serial-logs <serial.jsonl 或会话目录> [--tail N | --after SEQ] [--follow | --through SEQ]";
 
 enum Start {
     Tail(usize),
@@ -26,18 +26,6 @@ enum Start {
 #[derive(Deserialize)]
 struct Cursor {
     seq: u64,
-}
-
-fn read_record(reader: &mut BufReader<File>, line: &mut Vec<u8>) -> io::Result<Option<(u64, u64)>> {
-    let offset = reader.stream_position()?;
-    line.clear();
-    reader.read_until(b'\n', line)?;
-    if line.last() != Some(&b'\n') {
-        reader.seek(SeekFrom::Start(offset))?;
-        return Ok(None);
-    }
-    let cursor: Cursor = serde_json::from_slice(line)?;
-    Ok(Some((offset, cursor.seq)))
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -60,6 +48,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut root = None;
     let mut start = None;
     let mut follow = false;
+    let mut through: Option<u64> = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--root") if (discovery || port.is_some()) && root.is_none() => {
@@ -80,9 +69,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Start::After(amount.parse()?)
                 });
             }
+            Some("--through") if !discovery && through.is_none() => {
+                through = Some(
+                    args.next()
+                        .and_then(|value| value.into_string().ok())
+                        .ok_or(USAGE)?
+                        .parse()?,
+                );
+            }
             Some("--follow") if !discovery => follow = true,
             _ => return Err(USAGE.into()),
         }
+    }
+    if follow && through.is_some() {
+        return Err("--follow 和 --through 不能同时使用".into());
     }
     let mut path = if discovery || port.is_some() {
         let root =
@@ -119,8 +119,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let after = match start.unwrap_or(Start::Tail(50)) {
         Start::Tail(count) => {
             let mut offsets = VecDeque::new();
-            while let Some((offset, _)) = read_record(&mut reader, &mut line)? {
+            let mut offset = 0;
+            while let Some(record) = agent::read_log_record::<Cursor>(&mut reader, &mut line)? {
+                if through.is_some_and(|last| record.seq > last) {
+                    break;
+                }
                 offsets.push_back(offset);
+                offset += line.len() as u64;
                 if offsets.len() > count {
                     offsets.pop_front();
                 }
@@ -134,7 +139,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut output = io::stdout().lock();
     loop {
-        while let Some((_, seq)) = read_record(&mut reader, &mut line)? {
+        while let Some(Cursor { seq }) = agent::read_log_record(&mut reader, &mut line)? {
+            if through.is_some_and(|last| seq > last) {
+                break;
+            }
             if seq > after {
                 output.write_all(&line)?;
             }

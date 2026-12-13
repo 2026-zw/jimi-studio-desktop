@@ -1,8 +1,8 @@
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    path::PathBuf,
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
@@ -13,7 +13,7 @@ use std::{
 };
 
 use chrono::Local;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use jimi_serial_prototype::{agent, storage::prepare_directory};
 
@@ -36,7 +36,7 @@ enum Control {
     Send(Vec<u8>, String, SyncSender<io::Result<()>>),
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct LogLine {
     pub seq: u64,
     pub time: String,
@@ -106,6 +106,61 @@ fn display_text(text: &str) -> String {
         }
     }
     output
+}
+
+#[derive(Serialize)]
+pub struct LogSearchPage {
+    pub lines: Vec<LogLine>,
+    pub next: Option<u64>,
+}
+
+pub fn search_log(
+    reader: &mut BufReader<impl Read + Seek>,
+    term: &str,
+    offset: u64,
+    through: u64,
+) -> io::Result<LogSearchPage> {
+    const PAGE_ROWS: usize = 100;
+    const PAGE_BYTES: usize = 256 * 1024;
+
+    // Pagination resumes at the start of a complete JSONL record.
+    if offset != 0 {
+        reader.seek(SeekFrom::Start(offset - 1))?;
+        let mut separator = [0];
+        reader.read_exact(&mut separator)?;
+        if separator != [b'\n'] {
+            return Err(io::Error::other("日志位置已失效，请从头搜索"));
+        }
+    }
+    let mut offset = offset;
+    let mut lines = Vec::new();
+    let mut bytes = 0;
+    let mut raw = Vec::new();
+    let term = term.to_lowercase();
+    let exact_seq = term.strip_prefix('#').and_then(|seq| seq.parse().ok());
+    while let Some(mut line) = agent::read_log_record::<LogLine>(reader, &mut raw)? {
+        if line.seq > through {
+            break;
+        }
+        line.text = display_text(&line.text);
+        if term.is_empty()
+            || exact_seq == Some(line.seq)
+            || line.seq.to_string().contains(&term)
+            || line.time.to_lowercase().contains(&term)
+            || line.text.to_lowercase().contains(&term)
+        {
+            if lines.len() == PAGE_ROWS || (!lines.is_empty() && bytes + raw.len() > PAGE_BYTES) {
+                return Ok(LogSearchPage {
+                    lines,
+                    next: Some(offset),
+                });
+            }
+            bytes += raw.len();
+            lines.push(line);
+        }
+        offset += raw.len() as u64;
+    }
+    Ok(LogSearchPage { lines, next: None })
 }
 
 fn record(
@@ -192,7 +247,7 @@ fn session_file(root: PathBuf, port: &str) -> io::Result<(PathBuf, File)> {
     create_session_file(&port_dir, &start)
 }
 
-fn create_session_file(port_dir: &std::path::Path, start: &str) -> io::Result<(PathBuf, File)> {
+fn create_session_file(port_dir: &Path, start: &str) -> io::Result<(PathBuf, File)> {
     for suffix in 0..100 {
         let directory = if suffix == 0 {
             port_dir.join(start)
@@ -391,6 +446,32 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn searches_saved_rows_beyond_the_live_cache_and_resumes_at_the_next_match() {
+        let mut jsonl = Vec::new();
+        for seq in 1..=505 {
+            let text = if seq % 4 == 1 { "Boot marker" } else { "Idle" };
+            writeln!(jsonl, "{}", serde_json::json!({"seq": seq, "text": text, "time": "2026-12-13T09:30:00.000+08:00"})).unwrap();
+        }
+        jsonl.extend_from_slice(
+            br#"{"seq":506,"text":"Boot marker","time":"2026-12-13T09:30:00.000+08:00"}"#,
+        );
+        let mut reader = BufReader::new(io::Cursor::new(&jsonl));
+        let first = search_log(&mut reader, "boot MARKER", 0, 504).unwrap();
+        assert_eq!(first.lines.len(), 100);
+        assert_eq!(first.lines.first().unwrap().seq, 1);
+        assert_eq!(first.lines.last().unwrap().seq, 397);
+        let second = search_log(&mut reader, "boot marker", first.next.unwrap(), 504).unwrap();
+        assert_eq!(second.lines.first().unwrap().seq, 401);
+        assert_eq!(second.lines.last().unwrap().seq, 501);
+        assert!(second.next.is_none());
+        reader.rewind().unwrap();
+        assert!(search_log(&mut reader, "#506", 0, 506)
+            .unwrap()
+            .lines
+            .is_empty());
+    }
 
     #[test]
     fn same_second_sessions_add_suffix_only_when_needed() {

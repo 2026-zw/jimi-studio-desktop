@@ -160,6 +160,7 @@ impl Studio {
                             | "/desktop/cleanup-logs"
                             | "/desktop/send"
                             | "/desktop/restore-monitor"
+                            | "/desktop/search-logs"
                             | "/desktop/update"
                     ) {
                         let backend = backend.clone();

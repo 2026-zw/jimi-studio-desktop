@@ -1,12 +1,25 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, BufRead, Seek, SeekFrom},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+
+pub fn read_log_record<T: serde::de::DeserializeOwned>(
+    reader: &mut (impl BufRead + Seek),
+    line: &mut Vec<u8>,
+) -> io::Result<Option<T>> {
+    line.clear();
+    reader.read_until(b'\n', line)?;
+    if line.last() != Some(&b'\n') {
+        reader.seek(SeekFrom::Current(-(line.len() as i64)))?;
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_slice(line)?))
+}
 
 pub fn timestamp() -> String {
     Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false)

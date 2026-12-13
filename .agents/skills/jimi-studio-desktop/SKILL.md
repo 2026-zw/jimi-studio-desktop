@@ -10,7 +10,7 @@ description: Assist with Jimi Studio Desktop on Windows. Use when asked to read 
 ## 查看串口日志
 
 - 优先使用用户从监控页「给 Agent 看」复制的会话路径。若已接入本机 MCP，可用 `logs_position` 按串口获取路径与最新序号。
-- 使用随应用发布的 `jimi-serial-logs.exe`，传入确切的 `serial.jsonl` 路径和 `--tail 60`。后续对同一文件使用 `--after <最后序号>`。设备拔插或切换会话后先确认新路径，序号只在会话内有效。
+- 使用随应用发布的 `jimi-serial-logs.exe` 并传入确切的 `serial.jsonl` 路径。有指定范围时，读取 `--after <起始序号减一> --through <结束序号>`。没有指定范围时，可先用 `--tail 60`，后续对同一文件使用 `--after <最后序号>`。设备拔插或切换会话后先确认新路径，序号只在会话内有效。
 - 用日志序号和采集时间标注异常。保留相邻日志和多行续行的上下文。日志采集由桌面端负责，Agent 读取本地文件即可。
 
 ## 导入固件、烧录与恢复监控

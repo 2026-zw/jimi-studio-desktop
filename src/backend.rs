@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     env, fs, io,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -573,34 +573,67 @@ impl Backend {
         json!({ "session": id, "lines": lines })
     }
 
+    fn session_log(&self, port: &str, expected_session: &str) -> io::Result<(PathBuf, u64)> {
+        let sessions = self.sessions.lock().unwrap();
+        let session = sessions
+            .get(port)
+            .ok_or_else(|| invalid("这台设备还没有日志会话"))?;
+        let view = session.view.lock().unwrap();
+        let directory = view
+            .directory
+            .as_ref()
+            .filter(|path| {
+                path.file_name().and_then(|name| name.to_str()) == Some(expected_session)
+            })
+            .ok_or_else(|| invalid("日志会话已变化，请重试"))?;
+        Ok((directory.join("serial.jsonl"), view.seq))
+    }
+
     fn search_logs(&self, params: LogSearchRequest) -> io::Result<Value> {
         let port = port_name(&params.port)?;
-        let (directory, latest) = {
-            let sessions = self.sessions.lock().unwrap();
-            let session = sessions
-                .get(&port)
-                .ok_or_else(|| invalid("这台设备还没有日志会话"))?;
-            let view = session.view.lock().unwrap();
-            let directory = view
-                .directory
-                .as_ref()
-                .filter(|path| {
-                    path.file_name().and_then(|name| name.to_str()) == Some(params.session.as_str())
-                })
-                .ok_or_else(|| invalid("会话已变化，请重新打开搜索"))?;
-            (directory.clone(), view.seq)
-        };
+        let (path, latest) = self.session_log(&port, &params.session)?;
         let query = params.query.trim();
         if query.chars().count() > 256 {
             return Err(invalid("搜索内容不能超过 256 个字符"));
         }
         let through = params.through.unwrap_or(latest).min(latest);
-        let file = fs::File::open(directory.join("serial.jsonl"))?;
+        let file = fs::File::open(path)?;
         let page =
             crate::capture::search_log(&mut BufReader::new(file), query, params.offset, through)?;
         Ok(
             json!({"session": params.session, "through": through, "lines": page.lines, "next": page.next}),
         )
+    }
+
+    fn export_log_text(&self, params: PortRequest) -> io::Result<Value> {
+        let port = port_name(&params.port)?;
+        let (source, through) = self.session_log(&port, &params.session)?;
+        let mut reader = BufReader::new(fs::File::open(source)?);
+        let directory = self.downloads.lock().unwrap().clone();
+        let name = format!("{}-{}.txt", port, params.session);
+        let path = maintenance::save_validated_file(&directory, &name, |file| {
+            {
+                let mut output = BufWriter::new(&mut *file);
+                let mut raw = Vec::new();
+                while let Some(line) =
+                    agent::read_log_record::<agent::LogLine>(&mut reader, &mut raw)?
+                {
+                    if line.seq > through {
+                        break;
+                    }
+                    agent::write_log_text(&mut output, &line)?;
+                    if line.seq == through {
+                        break;
+                    }
+                }
+                output.flush()?;
+            }
+            if file.metadata()?.len() == 0 {
+                return Err(invalid("这个会话还没有可导出的文字日志"));
+            }
+            Ok(())
+        })?;
+        Ok(json!({"path": path}))
     }
 
     fn open_log_directory(&self, requested_port: &str) -> io::Result<()> {
@@ -1228,6 +1261,9 @@ impl Backend {
             ("POST", "/desktop/logs") => Ok(self.logs(serde_json::from_slice(request.body())?)),
             ("POST", "/desktop/search-logs") => {
                 self.search_logs(serde_json::from_slice(request.body())?)
+            }
+            ("POST", "/desktop/export-log-text") => {
+                self.export_log_text(serde_json::from_slice(request.body())?)
             }
             ("POST", "/desktop/send") => self.send_serial(serde_json::from_slice(request.body())?),
             ("POST", "/desktop/open-log-directory") => {

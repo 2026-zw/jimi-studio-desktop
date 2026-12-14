@@ -15,8 +15,8 @@ use jimi_serial_prototype::{
 use serde::Deserialize;
 
 const USAGE: &str = "jimi-serial-logs sessions [--root DIR]\n\
-     jimi-serial-logs --port COM12 [--root DIR] [--tail N | --after SEQ] [--follow | --through SEQ]\n\
-     jimi-serial-logs <serial.jsonl 或会话目录> [--tail N | --after SEQ] [--follow | --through SEQ]";
+     jimi-serial-logs --port COM12 [--root DIR] [--tail N | --after SEQ] [--follow | --through SEQ] [--text]\n\
+     jimi-serial-logs <serial.jsonl 或会话目录> [--tail N | --after SEQ] [--follow | --through SEQ] [--text]";
 
 enum Start {
     Tail(usize),
@@ -48,6 +48,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut root = None;
     let mut start = None;
     let mut follow = false;
+    let mut text = false;
     let mut through: Option<u64> = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -78,6 +79,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             Some("--follow") if !discovery => follow = true,
+            Some("--text") if !discovery => text = true,
             _ => return Err(USAGE.into()),
         }
     }
@@ -144,7 +146,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
             if seq > after {
-                output.write_all(&line)?;
+                if text {
+                    agent::write_log_text(&mut output, &serde_json::from_slice(&line)?)?;
+                } else {
+                    output.write_all(&line)?;
+                }
             }
         }
         output.flush()?;

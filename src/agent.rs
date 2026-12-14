@@ -1,12 +1,64 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, Seek, SeekFrom},
+    io::{self, BufRead, Seek, SeekFrom, Write},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
-use chrono::Local;
+use chrono::{DateTime, FixedOffset, Local};
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct LogLine {
+    pub seq: u64,
+    pub time: String,
+    pub text: String,
+}
+
+pub fn clean_log_text(text: &str) -> String {
+    let mut output = String::new();
+    let mut chars = text.trim_end_matches(['\r', '\n']).chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for code in chars.by_ref() {
+                if ('@'..='~').contains(&code) {
+                    break;
+                }
+            }
+        } else if ch == '\x1b' && chars.peek() == Some(&']') {
+            chars.next();
+            let mut escaped = false;
+            for code in chars.by_ref() {
+                if code == '\x07' || (escaped && code == '\\') {
+                    break;
+                }
+                escaped = code == '\x1b';
+            }
+        } else if ch == '\t' || !ch.is_control() {
+            output.push(ch);
+        }
+    }
+    output
+}
+
+pub fn write_log_text(output: &mut impl Write, line: &LogLine) -> io::Result<()> {
+    let text = clean_log_text(&line.text);
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    let offset = FixedOffset::east_opt(8 * 60 * 60).unwrap();
+    let timestamp = DateTime::parse_from_rfc3339(&line.time)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        .with_timezone(&offset);
+    writeln!(
+        output,
+        "{}  #{}  {}",
+        timestamp.format("%Y-%m-%d %H:%M:%S%.3f"),
+        line.seq,
+        text
+    )
+}
 
 pub fn read_log_record<T: serde::de::DeserializeOwned>(
     reader: &mut (impl BufRead + Seek),
@@ -154,6 +206,30 @@ pub fn sessions(root: &Path, selected: Option<&str>) -> io::Result<Vec<SessionDe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readable_logs_are_beijing_time_with_no_ansi_escapes_or_empty_lines() {
+        let line: LogLine = serde_json::from_str(
+            r#"{"seq":1583,"time":"2026-12-14T21:27:38.110Z","text":"\u001b[0;31mE (341801) EspSsl: SSL receive failed: -76\u001b[0m\r\n"}"#,
+        )
+        .unwrap();
+        let blank = LogLine {
+            seq: 1584,
+            time: line.time.clone(),
+            text: "\x1b[0m\r\n".into(),
+        };
+        let mut output = Vec::new();
+        write_log_text(&mut output, &line).unwrap();
+        write_log_text(&mut output, &blank).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "2026-12-15 05:27:38.110  #1583  E (341801) EspSsl: SSL receive failed: -76\n"
+        );
+        assert_eq!(
+            clean_log_text("\x1b]8;;https://example.test\x1b\\text\x1b]8;;\x07"),
+            "text"
+        );
+    }
 
     #[test]
     fn lists_active_stopped_and_interrupted_sessions_without_opening_ports() {

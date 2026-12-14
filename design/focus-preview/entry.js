@@ -187,8 +187,8 @@ function setup() {
         '日志文件 ' + range.path,
         range.custom
           ? '只读取 #' + range.from + ' 到 #' + range.to + '（含首尾）。使用 jimi-serial-logs：--after '
-            + (range.from - 1) + ' --through ' + range.to
-          : '读取本次会话的全部日志，从第一条读到文件末尾。使用 jimi-serial-logs：--after 0',
+            + (range.from - 1) + ' --through ' + range.to + ' --text'
+          : '读取本次会话的全部日志，从第一条读到文件末尾。使用 jimi-serial-logs：--after 0 --text',
       ].join('\n')),
       question.value,
     ].join('\n\n')

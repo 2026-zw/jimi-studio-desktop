@@ -13,7 +13,7 @@ export function useDesktopSettings() {
   const cleanupBusy = ref(false);
   const cleanupMessage = ref('');
   const cleanupFailures = ref([]);
-  const download = reactive({ id: '', busy: false, path: '', error: '' });
+  const download = reactive({ id: '', action: '下载', busy: false, path: '', error: '' });
   const softwareUpdate = reactive({
     busy: false, downloading: false, installing: false, path: '', error: '', result: null, notice: false,
   });
@@ -163,12 +163,12 @@ export function useDesktopSettings() {
     }
   }
 
-  async function downloadFirmware(id) {
+  async function saveToDownloads(route, body, id, action) {
     if (!isDesktop || download.busy) return;
     dismissDownloadNotice();
-    Object.assign(download, { id, busy: true, path: '', error: '' });
+    Object.assign(download, { id, action, busy: true, path: '', error: '' });
     try {
-      download.path = (await desktopCall('download', { id })).path;
+      download.path = (await desktopCall(route, body)).path;
     } catch (error) {
       download.error = error.message;
     } finally {
@@ -177,8 +177,16 @@ export function useDesktopSettings() {
     }
   }
 
+  function downloadFirmware(id) {
+    return saveToDownloads('download', { id }, id, '下载');
+  }
+
+  function exportLogText(device) {
+    return saveToDownloads('export-log-text', { port: device.id, session: device.session }, device.id, '导出');
+  }
+
   return { settingsPaths: paths, settingsLoading: loading, settingsLoadError: loadError, loadSettings, directoryAction,
-    retentionDays, cleanupPlan, cleanupBusy, cleanupMessage, cleanupFailures, inspectCleanup, applyCleanup, download, downloadFirmware,
+    retentionDays, cleanupPlan, cleanupBusy, cleanupMessage, cleanupFailures, inspectCleanup, applyCleanup, download, downloadFirmware, exportLogText,
     holdDownloadNotice, scheduleDownloadNotice, dismissDownloadNotice, softwareUpdate, updateWorking,
     checkSoftwareUpdate, downloadSoftwareUpdate, installSoftwareUpdate };
 }

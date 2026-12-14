@@ -13,9 +13,12 @@ use std::{
 };
 
 use chrono::Local;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use jimi_serial_prototype::{agent, storage::prepare_directory};
+use jimi_serial_prototype::{
+    agent::{self, LogLine},
+    storage::prepare_directory,
+};
 
 const MAX_LINES: usize = 400;
 const MAX_VIEW_BYTES: usize = 128 * 1024;
@@ -34,13 +37,6 @@ struct Entry<'a> {
 enum Control {
     Reset,
     Send(Vec<u8>, String, SyncSender<io::Result<()>>),
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-pub struct LogLine {
-    pub seq: u64,
-    pub time: String,
-    pub text: String,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -93,24 +89,6 @@ pub struct Session {
     commands: SyncSender<Control>,
 }
 
-fn display_text(text: &str) -> String {
-    let mut output = String::new();
-    let mut chars = text.trim_end_matches(['\r', '\n']).chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for code in chars.by_ref() {
-                if ('@'..='~').contains(&code) {
-                    break;
-                }
-            }
-        } else if ch == '\t' || !ch.is_control() {
-            output.push(ch);
-        }
-    }
-    output
-}
-
 #[derive(Serialize)]
 pub struct LogSearchPage {
     pub lines: Vec<LogLine>,
@@ -145,7 +123,7 @@ pub fn search_log(
         if line.seq > through {
             break;
         }
-        line.text = display_text(&line.text);
+        line.text = agent::clean_log_text(&line.text);
         if term.is_empty()
             || exact_seq == Some(line.seq)
             || line.seq.to_string().contains(&term)
@@ -184,7 +162,7 @@ fn record(
     let mut json = serde_json::to_vec(&entry)?;
     json.push(b'\n');
     file.write_all(&json)?;
-    let text = display_text(&entry.text);
+    let text = agent::clean_log_text(&entry.text);
 
     let mut view = view.lock().unwrap();
     view.seq = seq;

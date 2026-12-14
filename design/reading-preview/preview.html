@@ -50,6 +50,7 @@
             <button class="text-action follow-action" :aria-pressed="selected.follow" @click="toggleLogFollow(selected)">{{ selected.follow ? '跟随最新' : '回到最新' }}<small v-if="!selected.follow && unseenLogs(selected)">{{ unseenLogs(selected) }}</small></button>
             <button class="text-action filter-action" :aria-expanded="selected.searchOpen" @click="toggleSearch(selected)"><StudioIcon name="filter" />筛选</button>
             <button class="text-action" :disabled="!selected.lines.length" @click="copyLogs(selected)"><StudioIcon name="copy" />复制日志</button>
+            <button v-if="isDesktop && selected.session" class="text-action" title="导出本次会话的北京时间纯文本" :disabled="download.busy || !selected.seq" @click="exportLogText(selected)"><StudioIcon name="export" />{{ download.busy && download.id === selected.id ? '导出中…' : '导出文本' }}</button>
             <button class="text-action" title="只清除当前显示，保留日志文件" :disabled="selected.clearingLogs || (isDesktop && !selected.session) || (!selected.lines.length && !unseenLogs(selected))" @click="clearDisplayLogs(selected)"><StudioIcon name="trash" />清除日志</button>
             <button class="text-action" :disabled="!selected.online || selected.reconnecting || selected.resetting || selected.resetSubmitting" @click="resetDevice(selected)"><StudioIcon name="reset" />{{ selected.resetting || selected.resetSubmitting ? '复位中' : '复位' }}</button>
           </div>
@@ -71,6 +72,7 @@
                 <button class="text-action follow-action" :aria-pressed="item.follow" @click="toggleLogFollow(item)">{{ item.follow ? '跟随最新' : '回到最新' }}<small v-if="!item.follow && unseenLogs(item)">{{ unseenLogs(item) }}</small></button>
                 <button class="text-action filter-action" :aria-label="'筛选 ' + item.name + '日志'" :aria-expanded="item.searchOpen" @click="toggleSearch(item)"><StudioIcon name="filter" />筛选</button>
                 <button class="text-action" :aria-label="'复制 ' + item.name + '日志'" :disabled="!item.lines.length" @click="copyLogs(item)"><StudioIcon name="copy" /></button>
+                <button v-if="isDesktop && item.session" class="text-action" :aria-label="'导出 ' + item.name + ' 日志文本'" title="导出本次会话的北京时间纯文本" :disabled="download.busy || !item.seq" @click="exportLogText(item)"><StudioIcon name="export" /></button>
                 <button class="text-action" :aria-label="'清除 ' + item.name + '日志显示'" title="只清除当前显示，保留日志文件" :disabled="item.clearingLogs || (isDesktop && !item.session) || (!item.lines.length && !unseenLogs(item))" @click="clearDisplayLogs(item)"><StudioIcon name="trash" /></button>
                 <button class="text-action" :aria-label="'打开 ' + item.name + ' 日志文件夹'" :disabled="isDesktop && !item.file" @click="openPath(item)"><StudioIcon name="folder" /></button>
                 <button v-if="isDesktop && item.online && item.present && item.canReconnect" class="text-action" :aria-label="'重连 ' + item.name" :disabled="item.connectSubmitting || item.resetting" @click="serialAction('reconnect', item)"><StudioIcon name="reset" />重连</button>
@@ -513,7 +515,7 @@
       <p v-if="settingsLoadError" class="utility-notice" role="alert">{{ settingsLoadError }} <button class="text-action" @click="loadSettings">重试</button></p>
       <section v-for="kind in ['logs','downloads']" :key="kind" class="settings-section">
         <h2>{{ kind === 'logs' ? '日志保存位置' : '下载位置' }}</h2>
-        <p>{{ kind === 'logs' ? '日志自动写入此目录。更改位置后，新会话使用新目录。' : '从固件库下载的文件会保存到此目录。' }}</p>
+        <p>{{ kind === 'logs' ? '日志自动写入此目录。更改位置后，新会话使用新目录。' : '固件下载、软件更新包和导出的日志文本会保存到此目录。' }}</p>
         <form class="settings-directory" @submit.prevent="directoryAction(kind,'save')">
           <input v-model="settingsPaths[kind].path" :aria-label="kind === 'logs' ? '日志保存目录' : '下载保存目录'" placeholder="选择非 C 盘的文件夹" :disabled="!isDesktop || settingsLoading || settingsPaths[kind].busy">
           <button class="settings-action" type="button" :disabled="!isDesktop || settingsLoading || settingsPaths[kind].busy" @click="directoryAction(kind,'choose')">选择文件夹</button>
@@ -611,7 +613,7 @@
         <aside v-if="download.path || download.error" class="studio-toast download-toast" :role="download.error ? 'alert' : 'status'" @pointerenter="holdDownloadNotice" @pointerleave="scheduleDownloadNotice" @focusin="holdDownloadNotice" @focusout="scheduleDownloadNotice">
           <div class="studio-toast-title">
             <StudioIcon :name="download.error ? 'export' : 'check'" :size="16" />
-            <strong>{{ download.error ? '下载失败' : '已保存' }}</strong>
+            <strong>{{ download.error ? download.action + '失败' : '已保存' }}</strong>
             <button class="text-action" aria-label="关闭下载通知" @click="dismissDownloadNotice"><StudioIcon name="close" :size="16" /></button>
           </div>
           <p v-if="download.error">{{ download.error }}</p>

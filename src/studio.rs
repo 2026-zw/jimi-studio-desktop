@@ -174,6 +174,7 @@ impl Studio {
                             | "/desktop/restore-monitor"
                             | "/desktop/reconnect"
                             | "/desktop/search-logs"
+                            | "/desktop/export-log-text"
                             | "/desktop/update"
                             | "/desktop/update/download"
                     ) {

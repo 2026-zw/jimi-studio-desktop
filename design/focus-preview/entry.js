@@ -195,7 +195,7 @@ function setup() {
   })[drawer.value]);
   const drawerDescription = computed(() => ({
     devices: '切换设备时，其他会话继续采集。', compare: '选择要在第二栏显示的设备。',
-    agent: '确认各设备的日志范围，再把复制的内容粘贴到本机 Agent 对话里。',
+    agent: '默认选中本次会话的全部日志。可以调整范围再复制到 Agent 对话。',
     'log-search': logSearch.value ? logSearch.value.port + ' · ' + logSearch.value.session : '',
     path: isDesktop ? '当前设备的会话文件。' : '当前设备的会话文件。以下是预览路径。',
   })[drawer.value]);
@@ -716,9 +716,8 @@ function setup() {
       const path = pathFor(device.id);
       if (!path) return [];
       const latest = device.seq ?? device.lines.at(-1)?.seq ?? 0;
-      const from = device.clearedThrough ? device.clearedThrough + 1 : Math.max(1, latest - 59);
       return [{ port: device.id, session: device.session ?? '预览会话', path, latest,
-        from, to: latest, include: from <= latest }];
+        from: 1, to: latest, include: latest > 0 }];
     });
     question.value = compareDevice.value
       ? '请对照这两台设备的日志，指出行为发生分歧的时间，并引用对应日志序号。'
@@ -726,6 +725,14 @@ function setup() {
     copyStatus.value = '';
     drawer.value = 'agent';
     if (isDesktop) desktopCall('agent-grant').then(result => { agentGrant.value=result.target; }).catch(error => { copyStatus.value=error.message; });
+  }
+
+  function selectAllAgentLogs(range) {
+    const device = devices.value.find((item) => item.id === range.port);
+    if (device?.session === range.session && device.file === range.path) {
+      range.latest = Math.max(range.latest, device.seq);
+    }
+    Object.assign(range, { from: 1, to: range.latest, include: range.latest > 0 });
   }
 
   async function setAgentGrant(revoke = false) {
@@ -791,7 +798,7 @@ function setup() {
   return {
     isDesktop, devices, pages, page, selectedId, compareId, compare, focusMode, readingMode, feedback, lastFlash, drawer, question,
     copyStatus, toolSearch, demoNotice, flashDevice, curl, selected, compareDevice, shownDevices,
-    pinnedDevices, currentPage, onlineCount, drawerPath, agentPrompt, agentRanges, agentCanCopy, validAgentRange, drawerTitle, drawerDescription, searchedTools,
+    pinnedDevices, currentPage, onlineCount, drawerPath, agentPrompt, agentRanges, agentCanCopy, validAgentRange, selectAllAgentLogs, drawerTitle, drawerDescription, searchedTools,
     logSearch, openLogSearch, searchSession,
     selectPage, selectDevice, toggleCompare, closeDrawer, pickFromDrawer, toggleSearch, filteredLines, visibleReadingLines, onLogScroll, toggleLogFollow, unseenLogs, clearDisplayLogs, openFlash, chooseFlashPort,
     openAgent, copyAgent, copyAgentGuide, agentGuide, agentGuideCopy, copyLogs, copySelectedLogs, openPath, copyPath, demonstrate, resetDevice, exportLogs, connectionState, connectSelected, connectionHelp,

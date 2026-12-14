@@ -18,19 +18,8 @@ pub fn save_artifact(
     route: &str,
     expected_size: Option<u64>,
 ) -> io::Result<PathBuf> {
-    storage::prepare_directory(directory)?;
-    let temporary = directory.join(format!(
-        ".jimi-download-{}-{}.part",
-        std::process::id(),
-        chrono::Local::now().format("%Y%m%d%H%M%S%9f")
-    ));
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    let download = (|| {
-        studio_http::save_download(route, &mut file)?;
+    save_validated_file(directory, name, |file| {
+        studio_http::save_download(route, file)?;
         let actual_size = file.metadata()?.len();
         if actual_size == 0 || expected_size.is_some_and(|expected| actual_size != expected) {
             return Err(io::Error::other("下载内容不完整"));
@@ -43,8 +32,27 @@ pub fn save_artifact(
                 return Err(io::Error::other("服务器返回的文件不是 ZIP"));
             }
         }
-        file.sync_all()
-    })();
+        Ok(())
+    })
+}
+
+pub fn save_validated_file(
+    directory: &Path,
+    name: &str,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    storage::prepare_directory(directory)?;
+    let temporary = directory.join(format!(
+        ".jimi-download-{}-{}.part",
+        std::process::id(),
+        chrono::Local::now().format("%Y%m%d%H%M%S%9f")
+    ));
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let download = write(&mut file).and_then(|()| file.sync_all());
     drop(file);
     let result = download.and_then(|()| install_download(&temporary, directory, name));
     if result.is_err() {

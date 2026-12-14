@@ -5,7 +5,10 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -28,6 +31,8 @@ const MAX_IMAGE: usize = 50 * 1024 * 1024;
 pub struct Backend {
     root: Arc<Mutex<PathBuf>>,
     downloads: Arc<Mutex<PathBuf>>,
+    downloaded_update: Arc<Mutex<Option<crate::update::DownloadedUpdate>>>,
+    installing_update: Arc<AtomicBool>,
     state_dir: PathBuf,
     sessions: Arc<Mutex<BTreeMap<String, Session>>>,
     baud: Arc<Mutex<BTreeMap<String, u32>>>,
@@ -287,6 +292,13 @@ pub(crate) fn json_response(status: u16, data: Value) -> Response<Vec<u8>> {
         .unwrap()
 }
 
+fn flash_in_progress(job: &Value) -> bool {
+    matches!(
+        job["phase"].as_str(),
+        Some("prepare" | "writing" | "restore")
+    )
+}
+
 impl Backend {
     pub fn new(startup_port: Option<String>) -> io::Result<Self> {
         let settings = storage::settings_path().ok_or_else(|| invalid("请从非 C 盘运行芯工坊"))?;
@@ -300,6 +312,8 @@ impl Backend {
                 &state_dir.join(storage::DOWNLOAD_CONFIG),
                 "downloads",
             ))),
+            downloaded_update: Arc::new(Mutex::new(None)),
+            installing_update: Arc::new(AtomicBool::new(false)),
             state_dir,
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
             baud: Arc::new(Mutex::new(BTreeMap::new())),
@@ -314,10 +328,63 @@ impl Backend {
     }
 
     pub fn busy(&self) -> bool {
-        matches!(
-            self.job.lock().unwrap()["phase"].as_str(),
-            Some("prepare" | "writing" | "restore")
-        )
+        flash_in_progress(&self.job.lock().unwrap())
+    }
+
+    pub fn installing_update(&self) -> bool {
+        self.installing_update.load(Ordering::SeqCst)
+    }
+
+    pub fn stop_monitoring(&self) {
+        let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
+        for session in sessions.values() {
+            session.stop();
+        }
+        drop(sessions);
+    }
+
+    fn download_update(&self, tag: &str) -> io::Result<Value> {
+        let mut saved = self
+            .downloaded_update
+            .try_lock()
+            .map_err(|_| invalid("已有软件更新正在下载或准备安装"))?;
+        if self.installing_update() {
+            return Err(invalid("正在安装更新"));
+        }
+        let directory = self.downloads.lock().unwrap().clone();
+        let package = crate::update::download(tag, &directory)?;
+        let result = json!({"path": package.path});
+        *saved = Some(package);
+        Ok(result)
+    }
+
+    pub fn install_update(&self, window: isize) -> io::Result<()> {
+        let saved = self
+            .downloaded_update
+            .try_lock()
+            .map_err(|_| invalid("请等待更新下载完成"))?;
+        let package = saved.as_ref().ok_or_else(|| invalid("请先下载更新"))?;
+        {
+            let job = self.job.lock().unwrap();
+            if flash_in_progress(&job) {
+                return Err(invalid("请等烧录和恢复监控完成后再安装更新"));
+            }
+            if self.installing_update.swap(true, Ordering::SeqCst) {
+                return Err(invalid("正在安装更新"));
+            }
+        }
+        let result = (|| {
+            let mut installer = package.launch(&env::current_exe()?)?;
+            if let Err(error) = crate::window::close_for_update(window) {
+                let _ = installer.kill();
+                return Err(error);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.installing_update.store(false, Ordering::SeqCst);
+        }
+        result
     }
 
     fn connect(&self, port: &str, requested_baud: Option<u32>) -> io::Result<()> {
@@ -328,6 +395,9 @@ impl Backend {
             return Err(invalid("串口当前未接入"));
         }
         let mut sessions = self.sessions.lock().unwrap();
+        if self.installing_update() {
+            return Err(invalid("正在安装更新，串口即将关闭"));
+        }
         if let Some(session) = sessions
             .get(port)
             .filter(|session| session.view.lock().unwrap().status.is_active())
@@ -675,10 +745,10 @@ impl Backend {
         let python = python()?;
         let id = {
             let mut job = self.job.lock().unwrap();
-            if matches!(
-                job["phase"].as_str(),
-                Some("prepare" | "writing" | "restore")
-            ) {
+            if self.installing_update() {
+                return Err(invalid("正在安装更新，请重启后再烧录"));
+            }
+            if flash_in_progress(&job) {
                 return Err(invalid("已有烧录正在进行"));
             }
             let id = job["id"].as_u64().unwrap_or(0) + 1;
@@ -1026,10 +1096,9 @@ impl Backend {
         {
             ("GET", "/desktop/state") => self.state(),
             ("GET", "/desktop/update") => crate::update::check(),
-            ("POST", "/desktop/update/open") => {
+            ("POST", "/desktop/update/download") => {
                 let input: Value = serde_json::from_slice(request.body())?;
-                crate::update::open(input["tag"].as_str().unwrap_or_default())?;
-                Ok(json!({"ok":true}))
+                self.download_update(input["tag"].as_str().unwrap_or_default())
             }
             ("GET", "/desktop/settings") => Ok(self.directory_settings()),
             ("POST", "/desktop/settings") => {

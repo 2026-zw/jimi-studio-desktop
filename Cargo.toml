@@ -1,6 +1,6 @@
 [package]
 name = "jimi-serial-prototype"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 default-run = "jimi-serial-prototype"
 
@@ -9,6 +9,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serialport = { version = "4", default-features = false }
+sha2 = "0.11"
 url = "2"
 wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
 windows-sys = { version = "0.61", features = [

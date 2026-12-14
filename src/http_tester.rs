@@ -1,5 +1,5 @@
 use std::{
-    io,
+    io::{self, Write},
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
@@ -232,6 +232,20 @@ fn preview(handle: &Internet, start: Instant) -> io::Result<(String, usize, bool
     ))
 }
 
+fn open_client() -> io::Result<Internet> {
+    let session = Internet::check(unsafe {
+        WinHttpOpen(
+            wide("JimiStudio Desktop").as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        )
+    })?;
+    check(unsafe { WinHttpSetTimeouts(session.0, 7000, 7000, 15000, 15000) })?;
+    Ok(session)
+}
+
 fn send(mut req: HttpRequest, mut body: &[u8]) -> io::Result<HttpResponse> {
     let start = Instant::now();
     let mut url = Url::parse(&req.url).map_err(|_| invalid("无效的请求 URL"))?;
@@ -257,16 +271,7 @@ fn send(mut req: HttpRequest, mut body: &[u8]) -> io::Result<HttpResponse> {
             return Err(invalid("请求头格式不正确，或由 HTTP 连接管理"));
         }
     }
-    let session = Internet::check(unsafe {
-        WinHttpOpen(
-            wide("JimiStudio Desktop").as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            null(),
-            null(),
-            0,
-        )
-    })?;
-    check(unsafe { WinHttpSetTimeouts(session.0, 7000, 7000, 15000, 15000) })?;
+    let session = open_client()?;
     for redirects in 0..=10 {
         if start.elapsed() >= DEADLINE {
             return Err(io::Error::other("请求超过 30 秒"));
@@ -316,6 +321,84 @@ fn send(mut req: HttpRequest, mut body: &[u8]) -> io::Result<HttpResponse> {
         });
     }
     unreachable!()
+}
+
+pub(crate) fn github_asset(url: &str, limit: u64, output: &mut impl Write) -> io::Result<()> {
+    let mut url = Url::parse(url).map_err(|_| invalid("更新下载地址无效"))?;
+    let session = open_client()?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    for _ in 0..5 {
+        validate_url(&url)?;
+        if url.scheme() != "https"
+            || url.port().is_some()
+            || !matches!(
+                url.host_str(),
+                Some(
+                    "github.com"
+                        | "release-assets.githubusercontent.com"
+                        | "objects.githubusercontent.com"
+                )
+            )
+        {
+            return Err(invalid("更新下载地址不属于 GitHub Releases"));
+        }
+        let active = request_handle(
+            &session,
+            &url,
+            &Method::GET,
+            &[("Accept-Encoding".into(), "identity".into())],
+            &[],
+        )?;
+        let (status, _, headers) = read_headers(&active.handle)?;
+        let header = |field: &str| {
+            headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(field))
+                .map(|(_, value)| value.as_str())
+        };
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            url = url
+                .join(header("location").ok_or_else(|| invalid("更新下载缺少重定向地址"))?)
+                .map_err(|_| invalid("更新下载重定向地址无效"))?;
+            continue;
+        }
+        if status != 200 {
+            return Err(io::Error::other(format!("更新下载失败（HTTP {status}）")));
+        }
+        let expected = header("content-length").and_then(|value| value.parse::<u64>().ok());
+        if expected.is_some_and(|size| size > limit) {
+            return Err(invalid("更新文件超出大小限制"));
+        }
+        let mut total = 0;
+        let mut buffer = [0u8; 32 * 1024];
+        loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("更新下载超时，请重试"));
+            }
+            let mut read = 0;
+            check(unsafe {
+                WinHttpReadData(
+                    active.handle.0,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as u32,
+                    &mut read,
+                )
+            })?;
+            if read == 0 {
+                break;
+            }
+            total += u64::from(read);
+            if total > limit {
+                return Err(invalid("更新文件超出大小限制"));
+            }
+            output.write_all(&buffer[..read as usize])?;
+        }
+        if total == 0 || expected.is_some_and(|size| size != total) {
+            return Err(io::Error::other("更新文件下载不完整"));
+        }
+        return Ok(());
+    }
+    Err(invalid("更新下载重定向次数过多"))
 }
 
 pub fn run(payload: Vec<u8>) -> Response<Vec<u8>> {

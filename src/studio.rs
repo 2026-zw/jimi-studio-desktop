@@ -153,6 +153,18 @@ impl Studio {
                                 }
                             });
                         });
+                    } else if route == "/desktop/update/install" && request.method() == "POST" {
+                        let backend = backend.clone();
+                        std::thread::spawn(move || {
+                            use crate::backend::json_response;
+                            use serde_json::json;
+                            responder.respond(match backend.install_update(owner) {
+                                Ok(()) => json_response(200, json!({ "ok": true })),
+                                Err(error) => {
+                                    json_response(400, json!({ "error": error.to_string() }))
+                                }
+                            });
+                        });
                     } else if matches!(
                         route,
                         "/desktop/download"
@@ -162,6 +174,7 @@ impl Studio {
                             | "/desktop/restore-monitor"
                             | "/desktop/search-logs"
                             | "/desktop/update"
+                            | "/desktop/update/download"
                     ) {
                         let backend = backend.clone();
                         std::thread::spawn(move || responder.respond(backend.handle(request)));

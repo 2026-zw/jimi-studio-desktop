@@ -1,4 +1,4 @@
-import { onMounted, onUnmounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { desktopCall, isDesktop } from './desktop-preview';
 
 export function useDesktopSettings() {
@@ -15,15 +15,18 @@ export function useDesktopSettings() {
   const cleanupFailures = ref([]);
   const download = reactive({ id: '', busy: false, path: '', error: '' });
   const softwareUpdate = reactive({
-    busy: false, opening: false, error: '', result: null, notice: false,
+    busy: false, downloading: false, installing: false, path: '', error: '', result: null, notice: false,
   });
+  const updateWorking = computed(() => softwareUpdate.busy || softwareUpdate.downloading || softwareUpdate.installing);
 
   async function checkSoftwareUpdate({ automatic = false } = {}) {
-    if (!isDesktop || softwareUpdate.busy || softwareUpdate.opening) return;
+    if (!isDesktop || updateWorking.value) return;
     softwareUpdate.busy = true;
     softwareUpdate.error = '';
     try {
-      softwareUpdate.result = await desktopCall('update');
+      const result = await desktopCall('update');
+      if (softwareUpdate.result?.latest !== result.latest) softwareUpdate.path = '';
+      softwareUpdate.result = result;
       if (automatic || !softwareUpdate.result.available) {
         softwareUpdate.notice = automatic && softwareUpdate.result.available;
       }
@@ -34,17 +37,30 @@ export function useDesktopSettings() {
     }
   }
 
-  async function openSoftwareRelease() {
-    if (!softwareUpdate.result?.available || softwareUpdate.opening || softwareUpdate.busy) return;
-    softwareUpdate.opening = true;
+  async function downloadSoftwareUpdate() {
+    if (!softwareUpdate.result?.available || updateWorking.value) return;
+    softwareUpdate.downloading = true;
     softwareUpdate.error = '';
+    softwareUpdate.path = '';
     try {
-      await desktopCall('update/open', { tag: softwareUpdate.result.latest });
-      softwareUpdate.notice = false;
+      const result = await desktopCall('update/download', { tag: softwareUpdate.result.latest });
+      softwareUpdate.path = result.path;
     } catch (error) {
       softwareUpdate.error = error.message;
     } finally {
-      softwareUpdate.opening = false;
+      softwareUpdate.downloading = false;
+    }
+  }
+
+  async function installSoftwareUpdate() {
+    if (!softwareUpdate.path || updateWorking.value) return;
+    softwareUpdate.installing = true;
+    softwareUpdate.error = '';
+    try {
+      await desktopCall('update/install', {});
+    } catch (error) {
+      softwareUpdate.error = error.message;
+      softwareUpdate.installing = false;
     }
   }
   onMounted(() => checkSoftwareUpdate({ automatic: true }));
@@ -163,5 +179,6 @@ export function useDesktopSettings() {
 
   return { settingsPaths: paths, settingsLoading: loading, settingsLoadError: loadError, loadSettings, directoryAction,
     retentionDays, cleanupPlan, cleanupBusy, cleanupMessage, cleanupFailures, inspectCleanup, applyCleanup, download, downloadFirmware,
-    holdDownloadNotice, scheduleDownloadNotice, dismissDownloadNotice, softwareUpdate, checkSoftwareUpdate, openSoftwareRelease };
+    holdDownloadNotice, scheduleDownloadNotice, dismissDownloadNotice, softwareUpdate, updateWorking,
+    checkSoftwareUpdate, downloadSoftwareUpdate, installSoftwareUpdate };
 }

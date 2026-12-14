@@ -486,19 +486,24 @@
       <section class="settings-section settings-update">
         <div class="settings-update-copy">
           <h2>软件更新</h2>
-          <p>启动时自动检查更新，发现新版后可打开发布页下载。</p>
+          <p>启动时自动检查更新，可在软件内下载和安装。</p>
           <div class="settings-feedback" role="status">
             <p v-if="softwareUpdate.error" class="settings-update-error">{{ softwareUpdate.error }}</p>
+            <p v-else-if="softwareUpdate.path">{{ softwareUpdate.installing ? '正在安装更新，芯工坊将重新启动。' : softwareUpdate.result.latest + ' 已下载，可以安装。' }}</p>
             <p v-else-if="softwareUpdate.result">当前版本 {{ softwareUpdate.result.current }}。{{ softwareUpdate.result.available ? '可下载 ' + softwareUpdate.result.latest : softwareUpdate.result.unpublished ? '仓库暂无正式发布。' : '当前已是最新正式版。' }}</p>
           </div>
         </div>
         <div class="row-actions">
-          <button type="button" :class="softwareUpdate.result?.available ? 'settings-action' : 'share-action'" :disabled="!isDesktop || softwareUpdate.busy || softwareUpdate.opening" :aria-busy="softwareUpdate.busy" @click="checkSoftwareUpdate()">
+          <button type="button" :class="softwareUpdate.result?.available ? 'settings-action' : 'share-action'" :disabled="!isDesktop || updateWorking" :aria-busy="softwareUpdate.busy" @click="checkSoftwareUpdate()">
             <StudioIcon name="reset" :class="{ 'update-spinner': softwareUpdate.busy }" />
             {{ softwareUpdate.busy ? '检查中…' : '检查更新' }}
           </button>
-          <button v-if="softwareUpdate.result?.available" type="button" class="share-action" :disabled="softwareUpdate.busy || softwareUpdate.opening" @click="openSoftwareRelease">
-            <StudioIcon name="export" />打开新版下载
+          <button v-if="softwareUpdate.path && softwareUpdate.error" type="button" class="settings-action" :disabled="updateWorking" @click="downloadSoftwareUpdate">重新下载</button>
+          <button v-if="softwareUpdate.path" type="button" class="share-action" :disabled="updateWorking" @click="installSoftwareUpdate">
+            <StudioIcon name="reset" />{{ softwareUpdate.installing ? '正在安装…' : '安装并重启' }}
+          </button>
+          <button v-else-if="softwareUpdate.result?.available" type="button" class="share-action" :disabled="updateWorking" @click="downloadSoftwareUpdate">
+            <StudioIcon name="export" />{{ softwareUpdate.downloading ? '下载中…' : '下载更新' }}
           </button>
         </div>
       </section>
@@ -591,11 +596,12 @@
         <aside v-if="softwareUpdate.notice" class="studio-toast" aria-label="软件更新提醒">
           <div class="studio-toast-title">
             <StudioIcon name="reset" :size="16" />
-            <strong role="status">发现新版本 {{ softwareUpdate.result.latest }}</strong>
+            <strong role="status">{{ softwareUpdate.path ? '更新已下载' : '发现新版本' }} {{ softwareUpdate.result.latest }}</strong>
             <button class="text-action" type="button" aria-label="关闭更新提醒" @click="softwareUpdate.notice = false"><StudioIcon name="close" :size="16" /></button>
           </div>
           <p v-if="softwareUpdate.error" class="settings-update-error" role="alert">{{ softwareUpdate.error }}</p>
-          <button class="share-action" type="button" :disabled="softwareUpdate.busy || softwareUpdate.opening" @click="openSoftwareRelease"><StudioIcon name="agent" />打开下载页</button>
+          <button v-if="softwareUpdate.path" class="share-action" type="button" :disabled="updateWorking" @click="installSoftwareUpdate"><StudioIcon name="reset" />{{ softwareUpdate.installing ? '正在安装…' : '安装并重启' }}</button>
+          <button v-else class="share-action" type="button" :disabled="updateWorking" @click="downloadSoftwareUpdate"><StudioIcon name="export" />{{ softwareUpdate.downloading ? '下载中…' : '下载更新' }}</button>
         </aside>
       </Transition>
       <Transition name="studio-toast">

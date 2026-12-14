@@ -41,19 +41,11 @@ pub fn open_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn open_external(url: &str) -> io::Result<()> {
-    let result = unsafe {
-        ShellExecuteW(
-            null_mut(),
-            wide("open").as_ptr(),
-            wide(url).as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    } as isize;
-    if result <= 32 {
-        return Err(io::Error::other(format!("无法打开发布页（错误 {result}）")));
+const WM_CLOSE_FOR_UPDATE: u32 = WM_APP + 1;
+
+pub fn close_for_update(window: isize) -> io::Result<()> {
+    if unsafe { PostMessageW(window as HWND, WM_CLOSE_FOR_UPDATE, 0, 0) } == 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -100,12 +92,18 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
             WM_CLOSE if state.is_null() => return 0,
+            WM_CLOSE if (*state).backend.installing_update() => return 0,
             WM_CLOSE if (*state).backend.busy() => {
                 report_error(window, "正在烧录或恢复监控，请等待本次操作结束");
                 return 0;
             }
             WM_SIZE if !state.is_null() => {
                 (*state).ui.resize(bounds(window));
+                return 0;
+            }
+            WM_CLOSE_FOR_UPDATE if !state.is_null() && (*state).backend.installing_update() => {
+                (*state).backend.stop_monitoring();
+                DestroyWindow(window);
                 return 0;
             }
             WM_DESTROY => {

@@ -907,12 +907,13 @@ dependencies = [
 
 [[package]]
 name = "jimi-serial-prototype"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "serde",
  "serde_json",
  "serialport",
+ "sha2",
  "url",
  "windows-sys 0.61.2",
  "wry",

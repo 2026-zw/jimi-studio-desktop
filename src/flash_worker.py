@@ -63,6 +63,7 @@ def run(config_path):
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if not esptool.__version__.startswith("4."):
         raise ValueError("请使用 ESP-IDF 自带的 esptool 4.x")
+    print("正在预检固件与分段", flush=True)
     with tempfile.TemporaryDirectory(dir=config_path.parent) as stage:
         if config.get("parts"):
             parts = [(offset(part["offset"]), pathlib.Path(part["image"]), part["size"])
@@ -76,6 +77,18 @@ def run(config_path):
             if config.get("sha256") and hashlib.sha256(image.read_bytes()).hexdigest() != config["sha256"].lower():
                 raise ValueError("固件 SHA-256 校验失败")
             parts = collect_parts(image, stage, config["offset"])
+        end = 0
+        for address, _, length in parts:
+            if address < end:
+                raise ValueError("固件分段的擦除范围重叠")
+            end = address + ((length + 4095) // 4096) * 4096
+            if end > (1 << 32):
+                raise ValueError("固件写入地址超出范围")
+
+        print("固件预检通过", flush=True)
+        print("JIMI_PREFLIGHT_READY", flush=True)
+        if sys.stdin.readline().strip() != "WRITE":
+            return
         print("正在读取芯片 Base MAC", flush=True)
         chip = esptool.detect_chip(port=config["port"], baud=115200, connect_attempts=3)
         try:
@@ -90,10 +103,7 @@ def run(config_path):
             if not size:
                 raise ValueError("无法确认设备 Flash 容量")
             capacity = cmds.flash_size_bytes(size)
-            end = 0
             for address, payload, length in parts:
-                if address < end:
-                    raise ValueError("固件分段的擦除范围重叠")
                 end = address + ((length + 4095) // 4096) * 4096
                 if end > capacity:
                     raise ValueError("固件写入范围超出设备 Flash")

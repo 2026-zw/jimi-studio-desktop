@@ -67,6 +67,8 @@ pub struct View {
     bytes: usize,
     pub resetting: bool,
     pub reset_message: Option<String>,
+    pub last_rx_at: Option<String>,
+    pub awaiting_reset_rx: bool,
     last_reset: Option<Instant>,
 }
 
@@ -84,6 +86,7 @@ fn run_reset(
 
 pub struct Session {
     pub baud: u32,
+    pub usb_identity: Option<(u16, u16, String)>,
     pub view: Arc<Mutex<View>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -221,6 +224,15 @@ fn capture<R: Read>(
         match port.read(&mut bytes) {
             Ok(0) => break Ok(()),
             Ok(count) => {
+                {
+                    let mut view = view.lock().unwrap();
+                    view.last_rx_at = Some(agent::timestamp());
+                    if view.awaiting_reset_rx {
+                        view.awaiting_reset_rx = false;
+                        view.reset_message =
+                            Some(format!("复位信号已发送，{port_name} 已收到串口数据"));
+                    }
+                }
                 for &byte in &bytes[..count] {
                     pending.push(byte);
                     if byte == b'\n' || pending.len() >= MAX_RECORD_BYTES {
@@ -270,7 +282,12 @@ fn create_session_file(port_dir: &Path, start: &str) -> io::Result<(PathBuf, Fil
 }
 
 impl Session {
-    pub fn start(port: String, baud: u32, root: PathBuf) -> io::Result<Self> {
+    pub fn start(
+        port: String,
+        baud: u32,
+        root: PathBuf,
+        usb_identity: Option<(u16, u16, String)>,
+    ) -> io::Result<Self> {
         let view = Arc::new(Mutex::new(View {
             status: Status::Connecting,
             open_issue: None,
@@ -280,6 +297,8 @@ impl Session {
             bytes: 0,
             resetting: false,
             reset_message: None,
+            last_rx_at: None,
+            awaiting_reset_rx: false,
             last_reset: None,
         }));
         let stop = Arc::new(AtomicBool::new(false));
@@ -360,8 +379,11 @@ impl Session {
                                         let mut view = worker_view.lock().unwrap();
                                         view.resetting = false;
                                         view.last_reset = Some(Instant::now());
+                                        view.awaiting_reset_rx = reset.is_ok();
                                         view.reset_message = Some(match reset {
-                                            Ok(()) => format!("已向 {port} 发送一次复位脉冲"),
+                                            Ok(()) => format!(
+                                                "已向 {port} 发送复位信号，尚未收到串口数据"
+                                            ),
                                             Err(error) => format!("{port} 复位失败：{error}"),
                                         });
                                     }
@@ -387,6 +409,7 @@ impl Session {
             })?;
         Ok(Self {
             baud,
+            usb_identity,
             view,
             stop,
             worker: Some(worker),
@@ -501,6 +524,8 @@ mod tests {
             bytes: 0,
             resetting: false,
             reset_message: None,
+            last_rx_at: None,
+            awaiting_reset_rx: true,
             last_reset: None,
         });
         let mut file = Vec::new();
@@ -535,11 +560,23 @@ mod tests {
             assert_eq!(records[1]["text"], " detail\n");
             assert_eq!(records[2]["seq"], 3);
             assert_eq!(records[2]["text"], "partial");
-            assert!(view.lock().unwrap().lines[0].text.contains("first"));
+            let view = view.lock().unwrap();
+            assert!(view.lines[0].text.contains("first"));
+            assert!(view.last_rx_at.is_some());
+            assert!(!view.awaiting_reset_rx);
             let right: serde_json::Value = serde_json::from_slice(&right).unwrap();
             assert_eq!(right["port"], "COM42");
             assert_eq!(right["seq"], 1);
         });
+    }
+
+    #[test]
+    fn no_input_does_not_confirm_a_reset_or_set_a_receive_time() {
+        let (file, view) = capture_fixture("COM41", b"");
+        assert!(file.is_empty());
+        let view = view.lock().unwrap();
+        assert!(view.last_rx_at.is_none());
+        assert!(view.awaiting_reset_rx);
     }
 
     #[test]

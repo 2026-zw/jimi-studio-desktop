@@ -172,6 +172,7 @@ impl Studio {
                             | "/desktop/cleanup-logs"
                             | "/desktop/send"
                             | "/desktop/restore-monitor"
+                            | "/desktop/reconnect"
                             | "/desktop/search-logs"
                             | "/desktop/update"
                             | "/desktop/update/download"

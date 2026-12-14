@@ -223,6 +223,14 @@ fn physical_ports() -> io::Result<Vec<SerialPortInfo>> {
     serialport::available_ports().map_err(io::Error::other)
 }
 
+fn usb_identity(info: &SerialPortInfo) -> Option<(u16, u16, String)> {
+    let SerialPortType::UsbPort(usb) = &info.port_type else {
+        return None;
+    };
+    let serial = usb.serial_number.as_deref()?.trim();
+    (!serial.is_empty()).then(|| (usb.vid, usb.pid, serial.to_ascii_uppercase()))
+}
+
 fn mac_of(info: &SerialPortInfo) -> Option<String> {
     let SerialPortType::UsbPort(usb) = &info.port_type else {
         return None;
@@ -388,12 +396,10 @@ impl Backend {
     }
 
     fn connect(&self, port: &str, requested_baud: Option<u32>) -> io::Result<()> {
-        if !physical_ports()?
-            .iter()
-            .any(|item| item.port_name.eq_ignore_ascii_case(port))
-        {
-            return Err(invalid("串口当前未接入"));
-        }
+        let physical = physical_ports()?
+            .into_iter()
+            .find(|item| item.port_name.eq_ignore_ascii_case(port))
+            .ok_or_else(|| invalid("串口当前未接入"))?;
         let mut sessions = self.sessions.lock().unwrap();
         if self.installing_update() {
             return Err(invalid("正在安装更新，串口即将关闭"));
@@ -414,8 +420,62 @@ impl Backend {
         if !(1200..=3_000_000).contains(&baud) {
             return Err(invalid("无效的串口波特率"));
         }
-        let session = Session::start(port.to_string(), baud, self.root.lock().unwrap().clone())?;
+        let session = Session::start(
+            port.to_string(),
+            baud,
+            self.root.lock().unwrap().clone(),
+            usb_identity(&physical),
+        )?;
         rates.insert(port.to_string(), baud);
+        sessions.insert(port.to_string(), session);
+        Ok(())
+    }
+
+    fn reconnect(&self, port: &str, expected_session: &str) -> io::Result<()> {
+        if self.busy() && self.job.lock().unwrap()["port"] == port {
+            return Err(invalid("目标串口由烧录任务持有"));
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        if self.installing_update() {
+            return Err(invalid("正在安装更新，串口即将关闭"));
+        }
+        let session = sessions.get(port).ok_or_else(|| invalid("串口尚未连接"))?;
+        {
+            let view = session.view.lock().unwrap();
+            if view.status != Status::Monitoring
+                || view.resetting
+                || !view
+                    .directory
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == expected_session)
+            {
+                return Err(invalid("当前会话已变化或正在复位，请稍后重试"));
+            }
+        }
+        let identity = session
+            .usb_identity
+            .clone()
+            .ok_or_else(|| invalid("此串口无法确认 USB 设备身份，请手动重新选择串口"))?;
+        let verify_device = || -> io::Result<()> {
+            if physical_ports()?.iter().any(|item| {
+                item.port_name == port && usb_identity(item).as_ref() == Some(&identity)
+            }) {
+                Ok(())
+            } else {
+                Err(invalid("原 USB 设备已断开或身份已变化，重连已停止"))
+            }
+        };
+        verify_device()?;
+        let baud = session.baud;
+        drop(sessions.remove(port));
+        verify_device()?;
+        let session = Session::start(
+            port.to_string(),
+            baud,
+            self.root.lock().unwrap().clone(),
+            Some(identity),
+        )?;
         sessions.insert(port.to_string(), session);
         Ok(())
     }
@@ -475,6 +535,9 @@ impl Backend {
                 "openIssue": session.as_ref().and_then(|view| view.open_issue),
                 "resetting": session.as_ref().is_some_and(|view| view.resetting),
                 "resetMessage": session.as_ref().and_then(|view| view.reset_message.as_deref()),
+                "lastRxAt": session.as_ref().and_then(|view| view.last_rx_at.as_deref()),
+                "awaitingResetRx": session.as_ref().is_some_and(|view| view.awaiting_reset_rx),
+                "canReconnect": sessions.get(name).is_some_and(|entry| entry.usb_identity.is_some()),
                 "file": session.as_ref().and_then(|view| view.directory.as_ref()).map(|directory| directory.join("serial.jsonl")),
                 "session": session.as_ref().and_then(|view| view.directory.as_ref()).and_then(|directory| directory.file_name()).map(|part| part.to_string_lossy()),
                 "seq": session.as_ref().map(|view| view.seq).unwrap_or(0),
@@ -858,7 +921,13 @@ impl Backend {
         }
     }
 
-    fn run_flash_worker(&self, port: &str, python: &Path, config: &Path) -> io::Result<()> {
+    fn run_flash_worker(
+        &self,
+        port: &str,
+        python: &Path,
+        config: &Path,
+        release_monitor: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         let reports = self.state_dir.join("flash-reports");
         storage::prepare_directory(&reports)?;
         let report_path = reports.join(format!(
@@ -874,11 +943,15 @@ impl Backend {
         let mut child = Command::new(python)
             .args(["-u", "-X", "utf8", "-c", include_str!("flash_worker.py")])
             .arg(config)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(0x08000000)
             .spawn()?;
+        let mut stdin = child.stdin.take();
+        let mut release_monitor = Some(release_monitor);
+        let mut gate_error = None;
+        let mut allowed = false;
         let mut stderr = child.stderr.take().unwrap();
         let errors = thread::spawn(move || {
             let mut content = Vec::new();
@@ -900,10 +973,28 @@ impl Backend {
                     break;
                 }
             }
+            let line = String::from_utf8_lossy(&bytes);
+            if line.trim() == "JIMI_PREFLIGHT_READY" {
+                let opened = (|| {
+                    let release = release_monitor
+                        .take()
+                        .ok_or_else(|| invalid("收到重复的烧录预检信号"))?;
+                    let mut ready = stdin.take().ok_or_else(|| invalid("烧录控制通道已关闭"))?;
+                    release()?;
+                    ready.write_all(b"WRITE\n")
+                })();
+                match opened {
+                    Ok(()) => allowed = true,
+                    Err(error) => {
+                        gate_error = Some(error);
+                        drop(stdin.take());
+                    }
+                }
+                continue;
+            }
             if let Err(error) = report.write_all(&bytes) {
                 report_error = Some(error);
             }
-            let line = String::from_utf8_lossy(&bytes);
             for part in line
                 .split(['\r', '\n'])
                 .map(str::trim)
@@ -918,16 +1009,25 @@ impl Backend {
                     || part.starts_with("已核对")
                     || part.starts_with("Writing at")
                 {
-                    self.job_update("writing", port, part.into());
+                    self.job_update(
+                        if allowed { "writing" } else { "prepare" },
+                        port,
+                        part.into(),
+                    );
                 }
                 last = part.into();
             }
         }
+        drop(stdin);
         drop(stdout);
         let exit = child.wait()?;
         let errors = errors.join().unwrap_or_default();
         if let Err(error) = report.write_all(&errors) {
             report_error = Some(error);
+        }
+        if let Some(error) = gate_error {
+            let _ = writeln!(report, "烧录停止：{error}");
+            return Err(error);
         }
         if !exit.success() {
             let stderr = String::from_utf8_lossy(&errors);
@@ -946,7 +1046,7 @@ impl Backend {
                     .to_owned()
             }));
         }
-        if !completed {
+        if !allowed || !completed {
             return Err(invalid("烧录结果缺少读回验证"));
         }
         if let Some(error) = report_error {
@@ -1068,13 +1168,20 @@ impl Backend {
                 "port": port, "mac": params.mac, "image": image, "offset": offset, "mode": mode, "sha256": sha, "parts": parts,
             }))?,
         )?;
-        let previous_session = self.sessions.lock().unwrap().remove(port);
-        let was_monitoring = previous_session
-            .as_ref()
-            .is_some_and(|session| session.view.lock().unwrap().status == Status::Monitoring);
-        drop(previous_session);
-        self.job_update("writing", port, "正在读取目标 Base MAC".into());
-        let result = self.run_flash_worker(port, python, &config);
+        let mut was_monitoring = false;
+        let result = self.run_flash_worker(port, python, &config, || {
+            if !matches_mac(port, &params.mac)? {
+                return Err(invalid("预检期间串口身份已变化，未写入"));
+            }
+            let previous_session = self.sessions.lock().unwrap().remove(port);
+            was_monitoring = previous_session
+                .as_ref()
+                .is_some_and(|session| session.view.lock().unwrap().status == Status::Monitoring);
+            drop(previous_session);
+            self.job.lock().unwrap()["monitorReleased"] = json!(was_monitoring);
+            self.job_update("writing", port, "正在读取目标 Base MAC".into());
+            Ok(())
+        });
         let _ = fs::remove_file(&config);
         if result.is_ok() || was_monitoring {
             self.job_update("restore", port, "正在尝试恢复同一设备的串口监控".into());
@@ -1157,6 +1264,11 @@ impl Backend {
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or("");
                 Ok(json!({ "image": self.stage_image(suffix, request.body())? }))
+            }
+            ("POST", "/desktop/reconnect") => {
+                let params: PortRequest = serde_json::from_slice(request.body())?;
+                self.reconnect(&port_name(&params.port)?, &params.session)?;
+                Ok(json!({"ok": true}))
             }
             ("POST", "/desktop/connect" | "/desktop/disconnect" | "/desktop/reset") => {
                 let params: PortRequest = serde_json::from_slice(request.body())?;

@@ -31,12 +31,13 @@
               <template v-else>{{ selected.id ? selected.name : '设备监控' }}</template>
             </h1>
           </div>
-          <p class="device-subtitle"><i class="status-dot" :class="{ offline: !selected.online, 'status-error': selected.status === 'failed' }"></i>{{ connectionState(selected) }}<template v-if="selected.id"><template v-if="selected.id !== selected.name"><span>·</span>{{ selected.id }}</template><span class="serial-rate">· {{ selected.baud }} bps</span></template></p>
+          <p class="device-subtitle"><i class="status-dot" :class="{ offline: !selected.online || (isDesktop && (!selected.present || selected.awaitingResetRx || !selected.lastRxAt)), 'status-error': selected.status === 'failed' }"></i>{{ connectionState(selected) }}<template v-if="selected.id"><template v-if="selected.id !== selected.name"><span>·</span>{{ selected.id }}</template><span class="serial-rate">· {{ selected.baud }} bps</span></template><span v-if="selected.lastRxAt" :title="selected.lastRxAt">· 最近接收 {{ selected.lastRxAt.slice(11, 19) }}</span></p>
         </div>
         <div class="device-actions">
           <label v-if="isDesktop && selected.present && !selected.online && selected.status !== 'failed'" class="baud-control">波特率 <select aria-label="波特率" :value="deviceBaud(selected)" @change="changeBaud(selected,$event.target.value)"><option v-for="rate in baudRates" :key="rate" :value="rate">{{ rate }}</option></select></label>
-          <button v-if="isDesktop && selected.online" class="text-action" @click="serialAction('disconnect', selected)">断开</button>
+          <button v-if="isDesktop && selected.online" class="text-action" :disabled="selected.connectSubmitting" @click="serialAction('disconnect', selected)">断开</button>
           <button v-else-if="isDesktop && selected.id && (selected.status !== 'failed' || selected.lines.length)" class="share-action" :disabled="selected.connectSubmitting || ['connecting','stopping'].includes(selected.status)" @click="connectSelected">{{ selected.connectSubmitting || selected.status === 'connecting' ? '正在连接…' : selected.status === 'stopping' ? '正在断开…' : selected.present ? (selected.status === 'failed' ? '重试 ' : '连接 ') + selected.id : '选择串口' }}</button>
+          <button v-if="isDesktop && !compareDevice && selected.online && selected.present && selected.canReconnect" class="text-action" :disabled="selected.connectSubmitting || selected.resetting" @click="serialAction('reconnect', selected)"><StudioIcon name="reset" />重连串口</button>
           <button v-if="selected.id" class="text-action" :disabled="devices.length < 2" :aria-pressed="compare" @click="toggleCompare"><StudioIcon name="compare" />{{ compare ? '结束对照' : '对照设备' }}</button>
           <button v-if="selected.id" :class="isDesktop && !selected.online ? 'text-action' : 'share-action'" :disabled="isDesktop && !selected.file" @click="openAgent">给 Agent 看 <StudioIcon name="agent" /></button>
         </div>
@@ -50,7 +51,7 @@
             <button class="text-action filter-action" :aria-expanded="selected.searchOpen" @click="toggleSearch(selected)"><StudioIcon name="filter" />筛选</button>
             <button class="text-action" :disabled="!selected.lines.length" @click="copyLogs(selected)"><StudioIcon name="copy" />复制日志</button>
             <button class="text-action" title="只清除当前显示，保留日志文件" :disabled="selected.clearingLogs || (isDesktop && !selected.session) || (!selected.lines.length && !unseenLogs(selected))" @click="clearDisplayLogs(selected)"><StudioIcon name="trash" />清除日志</button>
-            <button class="text-action" :disabled="!selected.online || selected.resetting || selected.resetSubmitting" @click="resetDevice(selected)"><StudioIcon name="reset" />{{ selected.resetting || selected.resetSubmitting ? '复位中' : '复位' }}</button>
+            <button class="text-action" :disabled="!selected.online || selected.reconnecting || selected.resetting || selected.resetSubmitting" @click="resetDevice(selected)"><StudioIcon name="reset" />{{ selected.resetting || selected.resetSubmitting ? '复位中' : '复位' }}</button>
           </div>
         </div>
         <div v-if="feedback && lastFlash === selected.id" class="flash-notice" role="status">{{ feedback }} <button v-if="desktopJob?.report" class="text-action" @click="openFlashReports">打开烧录报告</button></div>
@@ -64,7 +65,7 @@
           </div>
           <section v-for="item in shownDevices" :key="item.id" class="session" :aria-label="item.name + '日志'">
             <header v-if="compareDevice" class="session-heading">
-              <div><strong>{{ item.name }}</strong><span>{{ [item.id === item.name ? '' : item.id, connectionState(item)].filter(Boolean).join(' · ') }}</span></div>
+              <div><strong>{{ item.name }}</strong><span>{{ [item.id === item.name ? '' : item.id, connectionState(item), item.lastRxAt ? '最近接收 ' + item.lastRxAt.slice(11, 19) : ''].filter(Boolean).join(' · ') }}</span></div>
               <div class="log-actions">
                 <button v-if="item.id !== selected.id" class="text-action" @click="drawer = 'compare'">换设备</button>
                 <button class="text-action follow-action" :aria-pressed="item.follow" @click="toggleLogFollow(item)">{{ item.follow ? '跟随最新' : '回到最新' }}<small v-if="!item.follow && unseenLogs(item)">{{ unseenLogs(item) }}</small></button>
@@ -72,7 +73,8 @@
                 <button class="text-action" :aria-label="'复制 ' + item.name + '日志'" :disabled="!item.lines.length" @click="copyLogs(item)"><StudioIcon name="copy" /></button>
                 <button class="text-action" :aria-label="'清除 ' + item.name + '日志显示'" title="只清除当前显示，保留日志文件" :disabled="item.clearingLogs || (isDesktop && !item.session) || (!item.lines.length && !unseenLogs(item))" @click="clearDisplayLogs(item)"><StudioIcon name="trash" /></button>
                 <button class="text-action" :aria-label="'打开 ' + item.name + ' 日志文件夹'" :disabled="isDesktop && !item.file" @click="openPath(item)"><StudioIcon name="folder" /></button>
-                <button class="text-action" :aria-label="'复位 ' + item.name" :disabled="!item.online || item.resetting || item.resetSubmitting" @click="resetDevice(item)"><StudioIcon name="reset" />{{ item.resetting || item.resetSubmitting ? '复位中' : '复位' }}</button>
+                <button v-if="isDesktop && item.online && item.present && item.canReconnect" class="text-action" :aria-label="'重连 ' + item.name" :disabled="item.connectSubmitting || item.resetting" @click="serialAction('reconnect', item)"><StudioIcon name="reset" />重连</button>
+                <button class="text-action" :aria-label="'复位 ' + item.name" :disabled="!item.online || item.reconnecting || item.resetting || item.resetSubmitting" @click="resetDevice(item)"><StudioIcon name="reset" />{{ item.resetting || item.resetSubmitting ? '复位中' : '复位' }}</button>
               </div>
             </header>
             <div v-if="item.searchOpen" class="search-strip">
@@ -108,7 +110,7 @@
         <select v-model="txDraft.format" aria-label="发送格式"><option value="text">文本</option><option value="hex">HEX</option></select>
         <input v-model="txDraft.text" :placeholder="'发给 ' + selected.name" aria-label="串口指令" maxlength="4096" @keydown.up="previousSerialCommand" @keydown.down="previousSerialCommand">
         <select v-model="txDraft.ending" aria-label="行结束符"><option value="none">无换行</option><option value="lf">LF</option><option value="cr">CR</option><option value="crlf">CRLF</option></select>
-        <button class="share-action" :disabled="txDraft.busy || !txDraft.text">{{ txDraft.busy ? '发送中…' : '发送' }}</button>
+        <button class="share-action" :disabled="selected.reconnecting || txDraft.busy || !txDraft.text">{{ txDraft.busy ? '发送中…' : '发送' }}</button>
       </form>
       <footer class="session-footer">
         <span>{{ onlineCount }} 台设备正在监听</span>
@@ -211,7 +213,8 @@
             <progress :value="flash.progress" max="100" aria-label="模拟烧录进度">{{ flash.progress }}%</progress>
             <span>{{ flash.progress }}%</span>
           </div>
-          <p>{{ flash.target.id }} · {{ devices.filter(device => device.id !== flash.target.id && device.online).length }} 台其他设备仍在监听</p>
+          <p v-if="desktopJob?.phase === 'prepare'">{{ flash.target.id }} · 预检完成后再释放目标串口</p>
+          <p v-else>{{ flash.target.id }} · {{ devices.filter(device => device.id !== flash.target.id && device.online).length }} 台其他设备仍在监听</p>
         </section>
 
         <aside class="flash-summary" aria-label="本次烧录摘要">
@@ -247,7 +250,7 @@
             <button v-if="flash.warning && desktopJob?.verified" class="share-action" @click="restoreFlashMonitor">恢复监控</button>
             <button v-else class="share-action" :disabled="!flashImage || !flash.target || pickingImage" @click="writeFirmware">开始烧录</button>
             <button v-if="flash.warning && desktopJob?.report" class="text-action" @click="openFlashReports">打开烧录报告</button>
-            <button v-if="flash.warning && desktopJob?.report && !desktopJob.verified" class="text-action" @click="restoreFlashMonitor">恢复监控</button>
+            <button v-if="flash.warning && desktopJob?.monitorReleased && !desktopJob.verified && !desktopJob.session" class="text-action" @click="restoreFlashMonitor">恢复监控</button>
           </div>
           <p class="flash-foot" v-if="!isDesktop">本页使用模拟设备与固件。</p>
         </aside>

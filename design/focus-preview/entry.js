@@ -364,18 +364,27 @@ function setup() {
   }
 
   async function serialAction(action, device) {
-    if (action === 'connect' && (device.connectSubmitting || ['connecting', 'stopping'].includes(device.status))) return;
-    if (action === 'connect') {
+    const connecting = action === 'connect' || action === 'reconnect';
+    if (connecting && (device.connectSubmitting || ['connecting', 'stopping'].includes(device.status))) return;
+    if (connecting) {
       feedback.value = '';
       device.connectSubmitting = true;
+      device.reconnecting = action === 'reconnect';
     }
     try {
-      await desktopCall(action, { port: device.id, baud: action === 'connect' ? deviceBaud(device) : undefined });
+      await desktopCall(action, {
+        port: device.id,
+        baud: action === 'connect' ? deviceBaud(device) : undefined,
+        session: action === 'reconnect' ? device.session : undefined,
+      });
       await refreshDesktop();
     } catch (error) {
       feedback.value = error.message;
     } finally {
-      if (action === 'connect') device.connectSubmitting = false;
+      if (connecting) {
+        device.connectSubmitting = false;
+        device.reconnecting = false;
+      }
     }
   }
 
@@ -390,7 +399,7 @@ function setup() {
   async function sendSerialCommand() {
     const device = selected.value;
     const draft = txDraft.value;
-    if (!isDesktop || !device.online || !draft?.text || draft.busy) return;
+    if (!isDesktop || !device.online || device.reconnecting || !draft?.text || draft.busy) return;
     draft.busy = true;
     const text = draft.text;
     try {
@@ -422,10 +431,15 @@ function setup() {
   }
 
   function connectionState(device) {
+    if (device.reconnecting) return '正在重连';
     if (device.resetting || device.resetSubmitting) return '复位中';
     if (device.connectSubmitting || device.status === 'connecting') return '正在连接';
     if (device.status === 'stopping') return '正在断开';
-    if (device.online) return '正在监听';
+    if (device.online) {
+      if (isDesktop && !device.present) return '设备已移除';
+      if (device.awaitingResetRx) return '复位信号已发，等待数据';
+      return isDesktop && !device.lastRxAt ? '串口已打开，等待数据' : '正在监听';
+    }
     if (device.openIssue === 'studio_busy') return '串口已被占用';
     if (device.status === 'failed' && device.present) return '连接失败';
     return '未连接';
@@ -667,7 +681,7 @@ function setup() {
   }
 
   async function resetDevice(device) {
-    if (!device.online || device.resetting || device.resetSubmitting) return;
+    if (!device.online || device.reconnecting || device.resetting || device.resetSubmitting) return;
     if (isDesktop) {
       device.resetSubmitting = true;
       feedback.value = '';

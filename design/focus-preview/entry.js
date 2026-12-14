@@ -177,15 +177,18 @@ function setup() {
       && range.from >= 1 && range.from <= range.to && range.to <= range.latest;
   }
   const chosenAgentRanges = computed(() => agentRanges.value.filter((range) => range.include));
-  const agentCanCopy = computed(() => chosenAgentRanges.value.length > 0 && chosenAgentRanges.value.every(validAgentRange));
+  const agentCanCopy = computed(() => chosenAgentRanges.value.length > 0
+    && chosenAgentRanges.value.every((range) => !range.custom || validAgentRange(range)));
   const agentPrompt = computed(() => agentCanCopy.value
     ? [
-      '请按各设备的文件和序号范围读取日志。序号只在同一文件内有效。',
+      '请读取以下设备的串口日志。',
       ...chosenAgentRanges.value.map((range) => [
         '设备 ' + range.port + ' · 会话 ' + range.session,
         '日志文件 ' + range.path,
-        '范围 #' + range.from + ' 到 #' + range.to + '（含首尾）。使用 jimi-serial-logs：--after '
-          + (range.from - 1) + ' --through ' + range.to,
+        range.custom
+          ? '只读取 #' + range.from + ' 到 #' + range.to + '（含首尾）。使用 jimi-serial-logs：--after '
+            + (range.from - 1) + ' --through ' + range.to
+          : '读取本次会话的全部日志，从第一条读到文件末尾。使用 jimi-serial-logs：--after 0',
       ].join('\n')),
       question.value,
     ].join('\n\n')
@@ -195,7 +198,7 @@ function setup() {
   })[drawer.value]);
   const drawerDescription = computed(() => ({
     devices: '切换设备时，其他会话继续采集。', compare: '选择要在第二栏显示的设备。',
-    agent: '默认选中本次会话的全部日志。可以调整范围再复制到 Agent 对话。',
+    agent: '默认读取本次会话的全部日志。需要时可以指定范围。',
     'log-search': logSearch.value ? logSearch.value.port + ' · ' + logSearch.value.session : '',
     path: isDesktop ? '当前设备的会话文件。' : '当前设备的会话文件。以下是预览路径。',
   })[drawer.value]);
@@ -717,7 +720,7 @@ function setup() {
       if (!path) return [];
       const latest = device.seq ?? device.lines.at(-1)?.seq ?? 0;
       return [{ port: device.id, session: device.session ?? '预览会话', path, latest,
-        from: 1, to: latest, include: latest > 0 }];
+        from: 1, to: latest, include: true, custom: false }];
     });
     question.value = compareDevice.value
       ? '请对照这两台设备的日志，指出行为发生分歧的时间，并引用对应日志序号。'
@@ -727,12 +730,16 @@ function setup() {
     if (isDesktop) desktopCall('agent-grant').then(result => { agentGrant.value=result.target; }).catch(error => { copyStatus.value=error.message; });
   }
 
-  function selectAllAgentLogs(range) {
+  function toggleAgentRange(range) {
+    if (range.custom) {
+      range.custom = false;
+      return;
+    }
     const device = devices.value.find((item) => item.id === range.port);
     if (device?.session === range.session && device.file === range.path) {
       range.latest = Math.max(range.latest, device.seq);
     }
-    Object.assign(range, { from: 1, to: range.latest, include: range.latest > 0 });
+    Object.assign(range, { from: 1, to: range.latest, custom: true });
   }
 
   async function setAgentGrant(revoke = false) {
@@ -798,7 +805,7 @@ function setup() {
   return {
     isDesktop, devices, pages, page, selectedId, compareId, compare, focusMode, readingMode, feedback, lastFlash, drawer, question,
     copyStatus, toolSearch, demoNotice, flashDevice, curl, selected, compareDevice, shownDevices,
-    pinnedDevices, currentPage, onlineCount, drawerPath, agentPrompt, agentRanges, agentCanCopy, validAgentRange, selectAllAgentLogs, drawerTitle, drawerDescription, searchedTools,
+    pinnedDevices, currentPage, onlineCount, drawerPath, agentPrompt, agentRanges, agentCanCopy, validAgentRange, toggleAgentRange, drawerTitle, drawerDescription, searchedTools,
     logSearch, openLogSearch, searchSession,
     selectPage, selectDevice, toggleCompare, closeDrawer, pickFromDrawer, toggleSearch, filteredLines, visibleReadingLines, onLogScroll, toggleLogFollow, unseenLogs, clearDisplayLogs, openFlash, chooseFlashPort,
     openAgent, copyAgent, copyAgentGuide, agentGuide, agentGuideCopy, copyLogs, copySelectedLogs, openPath, copyPath, demonstrate, resetDevice, exportLogs, connectionState, connectSelected, connectionHelp,

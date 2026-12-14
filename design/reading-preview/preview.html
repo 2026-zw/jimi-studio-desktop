@@ -651,15 +651,15 @@
             <fieldset v-for="range in agentRanges" :key="range.port" class="agent-range">
               <legend>{{ range.port }} · {{ range.session }}</legend>
               <div class="agent-range-head">
-                <label><input v-model="range.include" type="checkbox" :disabled="!range.latest"> 分享此设备</label>
-                <span>{{ range.latest ? '截至 #' + range.latest : '暂无日志' }}</span>
-                <button class="text-action" type="button" :disabled="!range.latest" @click="selectAllAgentLogs(range)">全部日志</button>
+                <label><input v-model="range.include" type="checkbox"> 分享此设备</label>
+                <span v-if="!range.custom && range.include">全部日志</span>
+                <button class="text-action" type="button" :aria-expanded="range.custom" :disabled="!range.include || !range.latest" @click="toggleAgentRange(range)">{{ range.custom ? '改回全部' : '指定范围' }}</button>
               </div>
-              <div class="agent-range-fields">
+              <div v-if="range.custom" class="agent-range-fields">
                 <label>起始序号<input v-model.number="range.from" type="number" min="1" :max="range.latest" :disabled="!range.include"></label>
                 <label>结束序号<input v-model.number="range.to" type="number" min="1" :max="range.latest" :disabled="!range.include"></label>
               </div>
-              <p v-if="range.include && !validAgentRange(range)" class="drawer-status" role="alert">请输入 1 至 {{ range.latest }} 之间的序号，起始序号须小于或等于结束序号。</p>
+              <p v-if="range.custom && range.include && !validAgentRange(range)" class="drawer-status" role="alert">请输入 1 至 {{ range.latest }} 之间的序号，起始序号须小于或等于结束序号。</p>
             </fieldset>
             <label class="drawer-field">想让 Agent 看什么？<textarea v-model="question" rows="3"></textarea></label>
             <label class="drawer-field">将复制到对话的内容<textarea :value="agentPrompt" id="agent-prompt" rows="8" readonly></textarea></label>

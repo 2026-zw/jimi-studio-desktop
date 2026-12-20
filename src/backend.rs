@@ -2,11 +2,11 @@ use std::{
     collections::{BTreeMap, HashSet},
     env, fs, io,
     io::{BufRead, BufReader, BufWriter, Read, Write},
-    os::windows::process::CommandExt,
+    os::windows::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -15,7 +15,7 @@ use std::{
 
 use chrono::Local;
 use jimi_serial_prototype::{agent, storage};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use serialport::{SerialPortInfo, SerialPortType};
 use wry::http::{Request, Response};
@@ -26,6 +26,74 @@ use crate::{
 };
 
 const MAX_IMAGE: usize = 50 * 1024 * 1024;
+const FLASH_COUNTS_FILE: &str = "firmware-flash-counts.json";
+type FlashRecords = BTreeMap<String, FlashRecord>;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+enum FlashRecord {
+    Detailed {
+        count: u64,
+        port: String,
+        verified_at: String,
+    },
+    Count(u64),
+}
+
+#[derive(Default)]
+struct AgentGrant {
+    targets: BTreeMap<String, String>,
+    revoked_ports: HashSet<String>,
+}
+
+impl AgentGrant {
+    fn legacy_target(&self) -> Option<(&String, &String)> {
+        (self.targets.len() == 1)
+            .then(|| self.targets.first_key_value())
+            .flatten()
+    }
+
+    fn reply(&self) -> Value {
+        json!({"target": self.legacy_target(), "targets": self.targets})
+    }
+}
+
+#[derive(Default)]
+struct FlashJobs {
+    next_id: u64,
+    jobs: BTreeMap<u64, Value>,
+}
+
+impl FlashJobs {
+    fn busy(&self) -> bool {
+        self.jobs.values().any(flash_in_progress)
+    }
+
+    fn check_port(&self, port: &str) -> io::Result<()> {
+        if self
+            .jobs
+            .values()
+            .any(|job| flash_in_progress(job) && job["port"] == port)
+        {
+            return Err(invalid(format!("{port} 已有烧录任务，请等它完成")));
+        }
+        Ok(())
+    }
+
+    fn reserve(&mut self, request: &FlashRequest) -> io::Result<u64> {
+        self.check_port(&request.port)?;
+        self.next_id += 1;
+        let id = self.next_id;
+        self.jobs.insert(
+            id,
+            json!({
+                "id": id, "phase": "prepare", "port": request.port, "mac": request.mac,
+                "firmwareName": request.firmware_name, "verified": false, "message": "正在准备固件",
+            }),
+        );
+        Ok(id)
+    }
+}
 
 #[derive(Clone)]
 pub struct Backend {
@@ -34,10 +102,12 @@ pub struct Backend {
     downloaded_update: Arc<Mutex<Option<crate::update::DownloadedUpdate>>>,
     installing_update: Arc<AtomicBool>,
     state_dir: PathBuf,
+    mirror: Arc<Mutex<crate::mirror::Mirror>>,
     sessions: Arc<Mutex<BTreeMap<String, Session>>>,
     baud: Arc<Mutex<BTreeMap<String, u32>>>,
-    agent_target: Arc<Mutex<Option<(String, String)>>>,
-    job: Arc<Mutex<Value>>,
+    agent_grant: Arc<Mutex<AgentGrant>>,
+    flash_jobs: Arc<Mutex<FlashJobs>>,
+    flash_records: Arc<Mutex<Option<FlashRecords>>>,
     startup_port: Option<String>,
 }
 
@@ -126,6 +196,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flash_jobs_reserve_ports_independently_through_verification_and_restore() {
+        let request = |port: &str, image: &str| -> FlashRequest {
+            serde_json::from_value(
+                json!({"port": port, "mac": "02:00:00:00:00:01", "firmwareName": image}),
+            )
+            .unwrap()
+        };
+        let mut jobs = FlashJobs::default();
+        let first = jobs.reserve(&request("COM12", "main.bin")).unwrap();
+        let second = jobs.reserve(&request("COM56", "comparison.bin")).unwrap();
+        assert_ne!(first, second);
+        assert!(jobs.reserve(&request("COM12", "third.bin")).is_err());
+        assert!(jobs.check_port("COM3").is_ok());
+        jobs.jobs.get_mut(&first).unwrap()["phase"] = json!("verify");
+        jobs.jobs.get_mut(&second).unwrap()["phase"] = json!("restore");
+        assert!(jobs.check_port("COM12").is_err());
+        assert!(jobs.check_port("COM56").is_err());
+        jobs.jobs.get_mut(&first).unwrap()["phase"] = json!("failed");
+        assert!(jobs.check_port("COM12").is_ok());
+        assert!(jobs.busy());
+        jobs.jobs.get_mut(&second).unwrap()["phase"] = json!("complete");
+        assert!(!jobs.busy());
+        assert_eq!(jobs.jobs[&first]["firmwareName"], "main.bin");
+        assert_eq!(jobs.jobs[&second]["firmwareName"], "comparison.bin");
+    }
+
+    #[test]
+    fn flash_history_preserves_old_counts_and_records_latest_verified_port() -> io::Result<()> {
+        let directory = std::env::current_dir()?
+            .join("target")
+            .join(format!("flash-counts-test-{}", std::process::id()));
+        fs::create_dir(&directory)?;
+        let path = directory.join(FLASH_COUNTS_FILE);
+        let first = "2026-12-16T12:00:00.000+08:00";
+        let latest = "2026-12-16T13:00:00.000+08:00";
+        let mut records = Some(load_flash_records(&path)?);
+        record_verified_firmware(&path, &mut records, "fw-one", "COM3", None)?;
+        record_verified_firmware(&path, &mut records, "", "COM3", Some(first))?;
+        assert!(!path.exists());
+        storage::write_config(&path, br#"{"fw-one":2,"fw-two":4}"#)?;
+        let mut records = Some(load_flash_records(&path)?);
+        record_verified_firmware(&path, &mut records, "fw-one", "COM3", Some(first))?;
+        let mut records = Some(load_flash_records(&path)?);
+        record_verified_firmware(&path, &mut records, "fw-one", "COM56", Some(latest))?;
+        record_verified_firmware(&path, &mut records, "fw-one", "COM12", Some(first))?;
+        record_verified_firmware(&path, &mut records, "fw-one", "COM5", None)?;
+        let history = load_flash_records(&path)?;
+        assert_eq!(history["fw-two"], FlashRecord::Count(4));
+        assert_eq!(
+            history["fw-one"],
+            FlashRecord::Detailed {
+                count: 5,
+                port: "COM56".into(),
+                verified_at: latest.into(),
+            }
+        );
+        fs::remove_file(path)?;
+        fs::remove_dir(directory)?;
+        Ok(())
+    }
+
+    #[test]
     fn sends_text_and_hex_with_the_selected_line_ending() {
         let mut request = SendRequest {
             port: "COM12".into(),
@@ -168,6 +300,8 @@ struct CleanupRequest {
     days: u32,
     root: Option<PathBuf>,
     #[serde(default)]
+    reports: bool,
+    #[serde(default)]
     entries: Vec<String>,
 }
 
@@ -180,6 +314,8 @@ struct DownloadRequest {
 struct FlashRequest {
     port: String,
     mac: String,
+    #[serde(default, rename = "firmwareName")]
+    firmware_name: String,
     #[serde(default)]
     firmware: String,
     #[serde(default)]
@@ -303,8 +439,59 @@ pub(crate) fn json_response(status: u16, data: Value) -> Response<Vec<u8>> {
 fn flash_in_progress(job: &Value) -> bool {
     matches!(
         job["phase"].as_str(),
-        Some("prepare" | "writing" | "restore")
+        Some("prepare" | "writing" | "verify" | "restore")
     )
+}
+
+fn load_flash_records(path: &Path) -> io::Result<FlashRecords> {
+    match fs::read(path) {
+        Ok(contents) => Ok(serde_json::from_slice(&contents)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn record_verified_firmware(
+    path: &Path,
+    records: &mut Option<FlashRecords>,
+    firmware: &str,
+    port: &str,
+    verified_at: Option<&str>,
+) -> io::Result<()> {
+    let Some(verified_at) = verified_at.filter(|_| !firmware.is_empty()) else {
+        return Ok(());
+    };
+    let mut updated = records
+        .as_ref()
+        .ok_or_else(|| invalid("无法读取原有烧录次数"))?
+        .clone();
+    let previous = match updated.get(firmware) {
+        Some(FlashRecord::Detailed { count, .. } | FlashRecord::Count(count)) => *count,
+        None => 0,
+    };
+    let (port, verified_at) = match updated.get(firmware) {
+        Some(FlashRecord::Detailed {
+            port,
+            verified_at: previous,
+            ..
+        }) if chrono::DateTime::parse_from_rfc3339(previous).ok()
+            > chrono::DateTime::parse_from_rfc3339(verified_at).ok() =>
+        {
+            (port.as_str(), previous.as_str())
+        }
+        _ => (port, verified_at),
+    };
+    updated.insert(
+        firmware.to_owned(),
+        FlashRecord::Detailed {
+            count: previous.saturating_add(1),
+            port: port.to_owned(),
+            verified_at: verified_at.to_owned(),
+        },
+    );
+    storage::write_config(path, &serde_json::to_vec(&updated)?)?;
+    *records = Some(updated);
+    Ok(())
 }
 
 impl Backend {
@@ -314,6 +501,7 @@ impl Backend {
         storage::prepare_directory(&state_dir)?;
         let root = storage::default_log_root(Some(&settings));
         storage::prepare_directory(&root)?;
+        let flash_records = load_flash_records(&state_dir.join(FLASH_COUNTS_FILE)).ok();
         let backend = Self {
             root: Arc::new(Mutex::new(root)),
             downloads: Arc::new(Mutex::new(storage::configured_directory(
@@ -323,20 +511,22 @@ impl Backend {
             downloaded_update: Arc::new(Mutex::new(None)),
             installing_update: Arc::new(AtomicBool::new(false)),
             state_dir,
+            mirror: Arc::default(),
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
             baud: Arc::new(Mutex::new(BTreeMap::new())),
-            agent_target: Arc::new(Mutex::new(None)),
-            job: Arc::new(Mutex::new(json!({ "phase": "idle" }))),
+            agent_grant: Arc::default(),
+            flash_jobs: Arc::default(),
+            flash_records: Arc::new(Mutex::new(flash_records)),
             startup_port,
         };
         if let Some(port) = &backend.startup_port {
-            backend.connect(port, None)?;
+            backend.connect(port, None, false)?;
         }
         Ok(backend)
     }
 
     pub fn busy(&self) -> bool {
-        flash_in_progress(&self.job.lock().unwrap())
+        self.flash_jobs.lock().unwrap().busy()
     }
 
     pub fn installing_update(&self) -> bool {
@@ -373,8 +563,8 @@ impl Backend {
             .map_err(|_| invalid("请等待更新下载完成"))?;
         let package = saved.as_ref().ok_or_else(|| invalid("请先下载更新"))?;
         {
-            let job = self.job.lock().unwrap();
-            if flash_in_progress(&job) {
+            let jobs = self.flash_jobs.lock().unwrap();
+            if jobs.busy() {
                 return Err(invalid("请等烧录和恢复监控完成后再安装更新"));
             }
             if self.installing_update.swap(true, Ordering::SeqCst) {
@@ -395,12 +585,24 @@ impl Backend {
         result
     }
 
-    fn connect(&self, port: &str, requested_baud: Option<u32>) -> io::Result<()> {
+    fn check_port_flash_reservation(&self, port: &str) -> io::Result<()> {
+        self.flash_jobs.lock().unwrap().check_port(port)
+    }
+
+    fn connect(
+        &self,
+        port: &str,
+        requested_baud: Option<u32>,
+        restoring_flash: bool,
+    ) -> io::Result<()> {
         let physical = physical_ports()?
             .into_iter()
             .find(|item| item.port_name.eq_ignore_ascii_case(port))
             .ok_or_else(|| invalid("串口当前未接入"))?;
         let mut sessions = self.sessions.lock().unwrap();
+        if !restoring_flash {
+            self.check_port_flash_reservation(port)?;
+        }
         if self.installing_update() {
             return Err(invalid("正在安装更新，串口即将关闭"));
         }
@@ -432,10 +634,8 @@ impl Backend {
     }
 
     fn reconnect(&self, port: &str, expected_session: &str) -> io::Result<()> {
-        if self.busy() && self.job.lock().unwrap()["port"] == port {
-            return Err(invalid("目标串口由烧录任务持有"));
-        }
         let mut sessions = self.sessions.lock().unwrap();
+        self.check_port_flash_reservation(port)?;
         if self.installing_update() {
             return Err(invalid("正在安装更新，串口即将关闭"));
         }
@@ -482,13 +682,11 @@ impl Backend {
 
     fn send_serial(&self, params: SendRequest) -> io::Result<Value> {
         let port = port_name(&params.port)?;
-        if self.busy() && self.job.lock().unwrap()["port"] == port {
-            return Err(invalid("目标串口由烧录任务持有"));
-        }
         let (bytes, label) = serial_payload(&params)?;
         let length = bytes.len();
         let receipt = {
             let sessions = self.sessions.lock().unwrap();
+            self.check_port_flash_reservation(&port)?;
             let session = sessions.get(&port).ok_or_else(|| invalid("串口尚未连接"))?;
             let same_session = session
                 .view
@@ -521,7 +719,12 @@ impl Backend {
         names.dedup();
         let devices: Vec<_> = names.iter().map(|name| {
             let physical = ports.iter().find(|item| &item.port_name == name);
-            let session = sessions.get(name).map(|session| session.view.lock().unwrap());
+            let active_session = sessions.get(name);
+            let device_identity = match physical {
+                Some(port) => usb_identity(port),
+                None => active_session.and_then(|session| session.usb_identity.clone()),
+            };
+            let session = active_session.map(|session| session.view.lock().unwrap());
             let (status, error) = match session.as_ref().map(|view| &view.status) {
                 Some(Status::Monitoring) => ("monitoring", None),
                 Some(Status::Connecting) => ("connecting", None),
@@ -531,6 +734,7 @@ impl Backend {
             };
             json!({
                 "id": name, "present": physical.is_some(), "mac": physical.and_then(mac_of),
+                "deviceIdentity": device_identity,
                 "status": status, "error": error, "baud": sessions.get(name).map(|session| session.baud).unwrap_or(115200),
                 "openIssue": session.as_ref().and_then(|view| view.open_issue),
                 "resetting": session.as_ref().is_some_and(|view| view.resetting),
@@ -543,9 +747,23 @@ impl Backend {
                 "seq": session.as_ref().map(|view| view.seq).unwrap_or(0),
             })
         }).collect();
+        let (job, flash_jobs) = {
+            let jobs = self.flash_jobs.lock().unwrap();
+            let latest = jobs.jobs.last_key_value().map(|(_, job)| job.clone());
+            let mut seen = HashSet::new();
+            let recent = jobs
+                .jobs
+                .values()
+                .rev()
+                .filter(|job| seen.insert(job["port"].as_str().unwrap()))
+                .cloned()
+                .collect::<Vec<_>>();
+            (latest, recent)
+        };
         Ok(json!({
-            "devices": devices, "job": self.job.lock().unwrap().clone(),
+            "devices": devices, "job": job.unwrap_or_else(|| json!({"phase": "idle"})), "flashJobs": flash_jobs,
             "root": self.root.lock().unwrap().clone(), "startup": self.startup_port,
+            "firmwareFlashRecords": *self.flash_records.lock().unwrap(),
         }))
     }
 
@@ -673,11 +891,21 @@ impl Backend {
     }
 
     fn cleanup(&self, params: CleanupRequest, apply: bool) -> io::Result<Value> {
-        let root = self.root.lock().unwrap().clone();
+        let root = if params.reports {
+            let reports = self.state_dir.join("flash-reports");
+            storage::prepare_directory(&reports)?;
+            reports
+        } else {
+            self.root.lock().unwrap().clone()
+        };
         if apply && params.root.as_ref() != Some(&root) {
             return Err(invalid("日志位置已变更，请重新检查清理范围"));
         }
-        let eligible = maintenance::old_sessions(&root, params.days)?;
+        let eligible = if params.reports {
+            maintenance::old_flash_reports(&root, params.days)?
+        } else {
+            maintenance::old_sessions(&root, params.days)?
+        };
         if !apply {
             let keys: Vec<_> = eligible.iter().map(|entry| &entry.key).collect();
             let bytes: u64 = eligible.iter().map(|entry| entry.bytes).sum();
@@ -690,8 +918,26 @@ impl Backend {
             .iter()
             .filter(|entry| requested.contains(&entry.key))
         {
-            match maintenance::delete_history(&root, entry) {
-                Ok(()) => removed += 1,
+            let result = if params.reports {
+                maintenance::delete_flash_report(&root, entry)
+            } else {
+                maintenance::delete_history(&root, entry)
+            };
+            match result {
+                Ok(()) => {
+                    removed += 1;
+                    if params.reports {
+                        let mut jobs = self.flash_jobs.lock().unwrap();
+                        let deleted = json!(entry.path);
+                        for job in jobs
+                            .jobs
+                            .values_mut()
+                            .filter(|job| job["report"] == deleted)
+                        {
+                            job["report"] = Value::Null;
+                        }
+                    }
+                }
                 Err(error) => failed.push(json!({ "name": entry.key, "error": error.to_string() })),
             }
         }
@@ -725,14 +971,16 @@ impl Backend {
     }
 
     fn stage_image(&self, suffix: &str, data: &[u8]) -> io::Result<String> {
-        use std::io::Write;
+        static NEXT_IMAGE: AtomicU64 = AtomicU64::new(0);
         if !matches!(suffix, "bin" | "zip") || data.is_empty() || data.len() > MAX_IMAGE {
             return Err(invalid("请选择非空的 BIN 或 ZIP，最大 50 MiB"));
         }
         let directory = self.image_dir()?;
         let id = format!(
-            "image-{}.{suffix}",
-            Local::now().format("%Y%m%d-%H%M%S-%9f")
+            "image-{}-{}-{}.{suffix}",
+            Local::now().format("%Y%m%d-%H%M%S-%9f"),
+            std::process::id(),
+            NEXT_IMAGE.fetch_add(1, Ordering::Relaxed)
         );
         fs::OpenOptions::new()
             .write(true)
@@ -825,11 +1073,23 @@ impl Backend {
             .collect())
     }
 
-    fn job_update(&self, phase: &str, port: &str, message: String) {
-        let mut job = self.job.lock().unwrap();
-        job["phase"] = json!(phase);
-        job["port"] = json!(port);
-        job["message"] = json!(message);
+    fn update_job(&self, id: u64, update: impl FnOnce(&mut Value)) {
+        let mut jobs = self.flash_jobs.lock().unwrap();
+        update(jobs.jobs.get_mut(&id).expect("registered flash job"));
+    }
+
+    fn job_update(&self, id: u64, phase: &str, message: String) {
+        self.update_job(id, |job| {
+            job["phase"] = json!(phase);
+            job["message"] = json!(message);
+            if let Some((_, percent)) = message.rsplit_once('(') {
+                if let Some(percent) = percent.strip_suffix("%)") {
+                    if let Ok(value) = percent.trim().parse::<u8>() {
+                        job["progress"] = json!(value.min(100));
+                    }
+                }
+            }
+        });
     }
 
     fn start_flash(&self, mut params: FlashRequest) -> io::Result<Value> {
@@ -840,46 +1100,65 @@ impl Backend {
         }
         let python = python()?;
         let id = {
-            let mut job = self.job.lock().unwrap();
+            // Reserve the port in the same lock order as a serial control request.
+            let _sessions = self.sessions.lock().unwrap();
+            let mut jobs = self.flash_jobs.lock().unwrap();
             if self.installing_update() {
                 return Err(invalid("正在安装更新，请重启后再烧录"));
             }
-            if flash_in_progress(&job) {
-                return Err(invalid("已有烧录正在进行"));
-            }
-            let id = job["id"].as_u64().unwrap_or(0) + 1;
-            *job = json!({ "id": id, "phase": "prepare", "port": params.port, "mac": params.mac, "verified": false, "message": "正在准备固件" });
-            id
+            jobs.reserve(&params)?
         };
         let worker = self.clone();
-        thread::spawn(move || {
+        let spawned = thread::Builder::new().spawn(move || {
             let port = params.port.clone();
-            match worker.flash(params, &python) {
+            let firmware = params.firmware.clone();
+            let result = worker.flash(id, params, &python);
+            let verified_at = worker.flash_jobs.lock().unwrap().jobs[&id]["verifiedAt"]
+                .as_str()
+                .map(str::to_owned);
+            let counted = record_verified_firmware(
+                &worker.state_dir.join(FLASH_COUNTS_FILE),
+                &mut worker.flash_records.lock().unwrap(),
+                &firmware,
+                &port,
+                verified_at.as_deref(),
+            );
+            if let Err(error) = counted {
+                worker.update_job(id, |job| {
+                    job["flashCountWarning"] = json!(format!("烧录次数未保存：{error}"));
+                });
+            }
+            match result {
                 Ok(()) => worker.job_update(
+                    id,
                     "complete",
-                    &port,
                     format!("烧录和校验已完成，已恢复 {port} 监控"),
                 ),
-                Err(error) => worker.job_update("failed", &port, error.to_string()),
+                Err(error) => worker.job_update(id, "failed", error.to_string()),
             }
         });
+        if let Err(error) = spawned {
+            self.job_update(id, "failed", format!("未能启动烧录任务：{error}"));
+            return Err(error);
+        }
         Ok(json!({ "id": id }))
     }
 
     fn agent_grant(&self, input: Value) -> io::Result<Value> {
-        let mut grant = self.agent_target.lock().unwrap();
+        let mut grant = self.agent_grant.lock().unwrap();
+        let port = port_name(input["port"].as_str().unwrap_or_default())?;
         if input["revoke"] == true {
-            *grant = None;
-        } else {
+            grant.targets.remove(&port);
+            grant.revoked_ports.insert(port);
+        } else if input["automatic"] != true || !grant.revoked_ports.contains(&port) {
             let identity: AgentTarget = serde_json::from_value(input)?;
-            let port = port_name(&identity.port)?;
             let mac = identity.mac.to_ascii_uppercase();
             if !matches_mac(&port, &mac)? {
                 return Err(invalid("目标设备身份已变化，未授权"));
             }
-            *grant = Some((port, mac));
+            grant.targets.insert(port, mac);
         }
-        Ok(json!({"target": *grant}))
+        Ok(grant.reply())
     }
 
     pub fn agent_call(&self, request: Value) -> io::Result<Value> {
@@ -887,7 +1166,9 @@ impl Backend {
         match request["tool"].as_str() {
             Some("devices_list") => {
                 let mut state = self.state()?;
-                state["authorized_target"] = json!(*self.agent_target.lock().unwrap());
+                let grant = self.agent_grant.lock().unwrap();
+                state["authorized_target"] = json!(grant.legacy_target());
+                state["authorized_targets"] = json!(grant.targets);
                 Ok(state)
             }
             Some("firmware_import") => {
@@ -922,24 +1203,24 @@ impl Backend {
                 {
                     return Err(invalid("请先导入本机固件"));
                 }
-                {
-                    let grant = self.agent_target.lock().unwrap();
-                    let authorized = grant.as_ref().is_some_and(|(port, mac)| {
-                        port.eq_ignore_ascii_case(&params.port)
-                            && mac.eq_ignore_ascii_case(&params.mac)
-                    });
-                    if !authorized {
-                        return Err(invalid("请先在桌面端为这台设备授权 Agent 烧录"));
-                    }
+                let grant = self.agent_grant.lock().unwrap();
+                let port = port_name(&params.port)?;
+                let authorized = grant
+                    .targets
+                    .get(&port)
+                    .is_some_and(|mac| mac.eq_ignore_ascii_case(&params.mac));
+                if !authorized {
+                    return Err(invalid("请先在桌面端为这台设备授权 Agent 烧录"));
                 }
                 self.start_flash(params)
             }
             Some("flash_status") => {
-                let status = self.job.lock().unwrap();
-                if args["id"].as_u64().is_none() || status["id"] != args["id"] {
-                    return Err(invalid("本机没有该烧录任务"));
-                }
-                Ok(status.clone())
+                let jobs = self.flash_jobs.lock().unwrap();
+                args["id"]
+                    .as_u64()
+                    .and_then(|id| jobs.jobs.get(&id))
+                    .cloned()
+                    .ok_or_else(|| invalid("本机没有该烧录任务"))
             }
             Some("logs_position") => {
                 let port = port_name(args["port"].as_str().unwrap_or_default())?;
@@ -956,6 +1237,7 @@ impl Backend {
 
     fn run_flash_worker(
         &self,
+        id: u64,
         port: &str,
         python: &Path,
         config: &Path,
@@ -971,8 +1253,9 @@ impl Backend {
         let mut report = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
             .open(&report_path)?;
-        self.job.lock().unwrap()["report"] = json!(report_path);
+        self.update_job(id, |job| job["report"] = json!(report_path));
         let mut child = Command::new(python)
             .args(["-u", "-X", "utf8", "-c", include_str!("flash_worker.py")])
             .arg(config)
@@ -1033,20 +1316,23 @@ impl Backend {
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
             {
-                if part == "Flash 校验通过" {
-                    self.job.lock().unwrap()["verified"] = json!(true);
+                if allowed && part == "Flash 校验通过" {
+                    self.update_job(id, |job| {
+                        if job["verified"] != true {
+                            job["verified"] = json!(true);
+                            job["verifiedAt"] = json!(agent::timestamp());
+                        }
+                    });
                 }
                 completed |= part == "校验通过，设备已复位";
-                if part.starts_with("正在")
+                if part.starts_with("正在校验 Flash · ") {
+                    self.job_update(id, "verify", part.into());
+                } else if part.starts_with("正在")
                     || part.starts_with("开始")
                     || part.starts_with("已核对")
                     || part.starts_with("Writing at")
                 {
-                    self.job_update(
-                        if allowed { "writing" } else { "prepare" },
-                        port,
-                        part.into(),
-                    );
+                    self.job_update(id, if allowed { "writing" } else { "prepare" }, part.into());
                 }
                 last = part.into();
             }
@@ -1083,16 +1369,16 @@ impl Backend {
             return Err(invalid("烧录结果缺少读回验证"));
         }
         if let Some(error) = report_error {
-            self.job.lock().unwrap()["report_warning"] = json!(error.to_string());
+            self.update_job(id, |job| job["report_warning"] = json!(error.to_string()));
         }
         Ok(())
     }
 
-    fn restore_monitor(&self, port: &str, mac: &str) -> io::Result<String> {
+    fn restore_monitor(&self, port: &str, mac: &str, restoring_flash: bool) -> io::Result<String> {
         for _ in 0..24 {
             thread::sleep(Duration::from_millis(125));
             if matches_mac(port, mac)? {
-                self.connect(port, None)?;
+                self.connect(port, None, restoring_flash)?;
                 for _ in 0..20 {
                     thread::sleep(Duration::from_millis(100));
                     let sessions = self.sessions.lock().unwrap();
@@ -1130,7 +1416,7 @@ impl Backend {
         Ok(response.into_body())
     }
 
-    fn flash(&self, params: FlashRequest, python: &Path) -> io::Result<()> {
+    fn flash(&self, id: u64, params: FlashRequest, python: &Path) -> io::Result<()> {
         let port = &params.port;
         let (image, offset, mode, sha, parts) = if !params.parts.is_empty() {
             if !params.image.is_empty() || !params.firmware.is_empty() {
@@ -1192,8 +1478,9 @@ impl Backend {
             return Err(invalid("串口身份已变化，未写入"));
         }
         let config = self.image_dir()?.join(format!(
-            "job-{}.json",
-            Local::now().format("%Y%m%d-%H%M%S-%9f")
+            "job-{}-{}-{id}.json",
+            Local::now().format("%Y%m%d-%H%M%S-%9f"),
+            std::process::id(),
         ));
         fs::write(
             &config,
@@ -1202,7 +1489,7 @@ impl Backend {
             }))?,
         )?;
         let mut was_monitoring = false;
-        let result = self.run_flash_worker(port, python, &config, || {
+        let result = self.run_flash_worker(id, port, python, &config, || {
             if !matches_mac(port, &params.mac)? {
                 return Err(invalid("预检期间串口身份已变化，未写入"));
             }
@@ -1211,15 +1498,15 @@ impl Backend {
                 .as_ref()
                 .is_some_and(|session| session.view.lock().unwrap().status == Status::Monitoring);
             drop(previous_session);
-            self.job.lock().unwrap()["monitorReleased"] = json!(was_monitoring);
-            self.job_update("writing", port, "正在读取目标 Base MAC".into());
+            self.update_job(id, |job| job["monitorReleased"] = json!(was_monitoring));
+            self.job_update(id, "writing", "正在读取目标 Base MAC".into());
             Ok(())
         });
         let _ = fs::remove_file(&config);
         if result.is_ok() || was_monitoring {
-            self.job_update("restore", port, "正在尝试恢复同一设备的串口监控".into());
-            match self.restore_monitor(port, &params.mac) {
-                Ok(session) => self.job.lock().unwrap()["session"] = json!(session),
+            self.job_update(id, "restore", "正在尝试恢复同一设备的串口监控".into());
+            match self.restore_monitor(port, &params.mac, true) {
+                Ok(session) => self.update_job(id, |job| job["session"] = json!(session)),
                 Err(error) if result.is_ok() => {
                     return Err(invalid(format!(
                         "写入和校验已完成，但{error}。可单独恢复监控。"
@@ -1235,6 +1522,12 @@ impl Backend {
         let result: io::Result<Value> = (|| match (request.method().as_str(), request.uri().path())
         {
             ("GET", "/desktop/state") => self.state(),
+            (method, path) if path == "/desktop/mirror" || path.starts_with("/desktop/mirror/") => {
+                self.mirror
+                    .lock()
+                    .unwrap()
+                    .handle(&self.state_dir, method, path, request.body())
+            }
             ("GET", "/desktop/update") => crate::update::check(),
             ("POST", "/desktop/update/download") => {
                 let input: Value = serde_json::from_slice(request.body())?;
@@ -1273,24 +1566,35 @@ impl Backend {
             }
             ("POST", "/desktop/flash") => self.start_flash(serde_json::from_slice(request.body())?),
             ("POST", "/desktop/restore-monitor") => {
-                if self.busy() {
-                    return Err(invalid("烧录还未结束"));
-                }
                 let identity: AgentTarget = serde_json::from_slice(request.body())?;
                 let port = port_name(&identity.port)?;
-                let session = self.restore_monitor(&port, &identity.mac.to_ascii_uppercase())?;
+                self.check_port_flash_reservation(&port)?;
+                let session =
+                    self.restore_monitor(&port, &identity.mac.to_ascii_uppercase(), false)?;
                 Ok(json!({"session":session}))
             }
-            ("GET", "/desktop/agent-grant") => {
-                Ok(json!({"target": *self.agent_target.lock().unwrap()}))
-            }
+            ("GET", "/desktop/agent-grant") => Ok(self.agent_grant.lock().unwrap().reply()),
             ("POST", "/desktop/agent-grant") => {
                 self.agent_grant(serde_json::from_slice(request.body())?)
             }
             ("POST", "/desktop/flash-reports") => {
-                let reports = self.state_dir.join("flash-reports");
-                storage::prepare_directory(&reports)?;
-                crate::window::open_directory(&reports)?;
+                let params: Value = serde_json::from_slice(request.body())?;
+                if let Some(id) = params["id"].as_u64() {
+                    let report = self
+                        .flash_jobs
+                        .lock()
+                        .unwrap()
+                        .jobs
+                        .get(&id)
+                        .and_then(|job| job["report"].as_str())
+                        .map(PathBuf::from)
+                        .ok_or_else(|| invalid("该烧录任务没有可用的报告文件"))?;
+                    crate::window::select_file(&report)?;
+                } else {
+                    let reports = self.state_dir.join("flash-reports");
+                    storage::prepare_directory(&reports)?;
+                    crate::window::open_directory(&reports)?;
+                }
                 Ok(json!({"ok":true}))
             }
             ("POST", "/desktop/stage") => {
@@ -1309,13 +1613,11 @@ impl Backend {
             ("POST", "/desktop/connect" | "/desktop/disconnect" | "/desktop/reset") => {
                 let params: PortRequest = serde_json::from_slice(request.body())?;
                 let port = port_name(&params.port)?;
-                if self.busy() && self.job.lock().unwrap()["port"] == port {
-                    return Err(invalid("目标串口由烧录任务持有"));
-                }
                 if request.uri().path() == "/desktop/connect" {
-                    self.connect(&port, params.baud)?;
+                    self.connect(&port, params.baud, false)?;
                 } else {
                     let sessions = self.sessions.lock().unwrap();
+                    self.check_port_flash_reservation(&port)?;
                     let session = sessions.get(&port).ok_or_else(|| invalid("串口尚未连接"))?;
                     if request.uri().path() == "/desktop/reset" {
                         session.reset()?;

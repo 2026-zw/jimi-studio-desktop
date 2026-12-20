@@ -1,10 +1,12 @@
-import { computed, createApp, h, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
-import { ArrowLeft, ArrowUpRight, BookOpen, Check, ChevronDown, Columns2, Copy, Cpu, Download, Ellipsis, FileBox, FolderOpen, Layers, ListFilter, Monitor, Plus, RotateCw, Search, Settings, SquareTerminal, Star, Trash2, Upload, X, Zap } from '@lucide/vue';
+import { computed, createApp, h, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { ArrowLeft, ArrowUpRight, BookOpen, Check, ChevronDown, Columns2, Copy, Cpu, Download, Ellipsis, FileBox, FolderOpen, Layers, ListFilter, Monitor, Plus, Puzzle, RotateCw, Search, Settings, Smartphone, SquareTerminal, Star, Trash2, Upload, X, Zap } from '@lucide/vue';
 import { useFlashPreview } from './flash-preview';
 import { useToolsPreview } from './studio-tools-preview';
 import { desktopCall, displayLine, isDesktop } from './desktop-preview';
-import { firmwareSize, firmwareTime } from './catalog-preview';
+import { firmwareSize, firmwareTime, flashHistoryOptions, matchesFlashHistory } from './catalog-preview';
 import { useDesktopSettings } from './settings-preview';
+import { usePhoneMirror } from './mirror-preview';
+import { useFirstRunGuide } from './guide-preview';
 import {
   DialogClose, DialogContent, DialogDescription, DialogOverlay, DialogPortal, DialogRoot, DialogTitle,
   DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuPortal, DropdownMenuRoot, DropdownMenuTrigger,
@@ -27,6 +29,8 @@ const iconSet = {
   library: Layers,
   http: SquareTerminal,
   docs: BookOpen,
+  mirror: Smartphone,
+  plugins: Puzzle,
   settings: Settings,
   filter: ListFilter,
   flash: Zap,
@@ -101,6 +105,7 @@ const pages = [
   { id: 'library', title: '固件库', note: '查找版本、上传固件和管理历史文件。' },
   { id: 'http', title: '接口测试', note: '粘贴 cURL，检查请求与响应。' },
   { id: 'docs', title: 'API 文档', note: '查看接口、请求参数和用法。' },
+  ...(isDesktop ? [{ id: 'mirror', title: '安卓投屏' }, { id: 'plugins', title: '插件' }] : []),
   { id: 'settings', title: '设置' },
 ];
 
@@ -108,6 +113,7 @@ const agentGuide = [
   '请读取下面的芯工坊桌面端 Skill，再按我接下来给出的任务协助。',
   'https://github.com/2026-zw/jimi-studio-desktop/blob/main/.agents/skills/jimi-studio-desktop/SKILL.md',
 ].join('\n');
+const presetAddresses = ['0x0', '0x20000', '0x210000'];
 
 function setup() {
   const devices = ref((isDesktop ? [] : demoDevices).map((device) => ({
@@ -124,16 +130,66 @@ function setup() {
   const localImage = ref(null);
   const pickingImage = ref(false);
   const flashSearch = ref('');
+  const flashHistory = ref('');
   const flashPage = ref(1);
   const flashTargetOpen = ref(false);
-  const desktopJob = ref(null);
-  const desktopFlashing = ref(false);
-  const desktopJobId = ref(null);
+  const firmwareFlashRecords = ref(null);
+  const flashJobs = ref([]);
+  const recentlyStarted = new Map();
+  const showFlashResults = ref(false);
+  const flashNoticeIds = reactive(new Set());
+  const flashNoticeTimers = new Map();
+  const taskNoticeExpanded = ref(false);
+  const submittingPort = ref('');
+  const autoReturnJob = ref(null);
+  const restoringPorts = reactive(new Set());
+  const flashTaskError = ref('');
   const agentGrant = ref(null);
+  const agentGrantBusy = ref(false);
   const tx = ref({});
   const baudRates = [9600, 19200, 38400, 57600, 74880, 115200, 230400, 460800, 921600, 1500000, 2000000];
   const baudPrefs = ref({});
   try { baudPrefs.value = JSON.parse(localStorage.getItem('jimi_device_baud') || '{}') || {}; } catch { /* Use default rates. */ }
+  const namePrefs = ref({});
+  try { namePrefs.value = JSON.parse(localStorage.getItem('jimi_device_names') || '{}') || {}; } catch { /* Use default names. */ }
+  const nameDraft = ref(null);
+  const deviceNameKey = (device) => device.deviceIdentity
+    ? 'usb:' + JSON.stringify(device.deviceIdentity) : 'port:' + device.id;
+  const customDeviceName = (device) => namePrefs.value[deviceNameKey(device)] || '';
+
+  function deviceLabel(device) {
+    const name = customDeviceName(device);
+    return name ? `${device.id}（${name}）` : device.name;
+  }
+
+  function editDeviceName(device) {
+    nameDraft.value = { port: device.id, key: deviceNameKey(device), value: customDeviceName(device), error: '' };
+    nextTick(() => {
+      const input = document.getElementById('device-name-' + device.id);
+      input?.focus();
+      input?.select();
+    });
+  }
+
+  function saveDeviceName(device) {
+    const draft = nameDraft.value;
+    if (!draft || draft.port !== device.id) return;
+    if (draft.key !== deviceNameKey(device)) {
+      draft.error = '串口对应的设备已变化，请重新编辑名称。';
+      return;
+    }
+    const name = draft.value.trim();
+    const updated = { ...namePrefs.value };
+    if (name) updated[draft.key] = name;
+    else delete updated[draft.key];
+    try {
+      localStorage.setItem('jimi_device_names', JSON.stringify(updated));
+      namePrefs.value = updated;
+      nameDraft.value = null;
+    } catch {
+      draft.error = '无法保存设备名称，请重试。';
+    }
+  }
   const deviceBaud = (device) => baudPrefs.value[device.id] || device.baud || 115200;
   function changeBaud(device, value) {
     baudPrefs.value[device.id] = Number(value);
@@ -155,11 +211,15 @@ function setup() {
   const flashDevice = ref('COM12');
   const curl = ref("curl 'https://iot.studio.jimitu.top/studio/api/health'");
 
-  const selected = computed(() => devices.value.find((device) => device.id === selectedId.value) ?? {
+  const presentDevices = computed(() => isDesktop
+    ? devices.value.filter((device) => device.present)
+      .sort((left, right) => Number(left.id.slice(3)) - Number(right.id.slice(3)))
+    : devices.value);
+  const selected = computed(() => presentDevices.value.find((device) => device.id === selectedId.value) ?? {
     id: '', name: '选择设备', online: false, baud: 115200, lines: [],
   });
   const compareDevice = computed(() => (
-    compare.value ? devices.value.find((device) => device.id === compareId.value && device.id !== selectedId.value) : undefined
+    compare.value ? presentDevices.value.find((device) => device.id === compareId.value && device.id !== selectedId.value) : undefined
   ));
   const shownDevices = computed(() => [selected.value, compareDevice.value].filter((device) => device?.id));
   const pinnedDevices = computed(() => {
@@ -168,7 +228,8 @@ function setup() {
     return [primary[0], selected.value];
   });
   const currentPage = computed(() => pages.find((item) => item.id === page.value));
-  const onlineCount = computed(() => devices.value.filter((item) => item.online && !item.flashing).length);
+  const onlineCount = computed(() => presentDevices.value.filter((item) => item.online && !item.flashing).length);
+  const deviceChoices = computed(() => presentDevices.value.filter((device) => drawer.value !== 'compare' || device.id !== selectedId.value));
   const pathFor = (id) => isDesktop ? devices.value.find((item) => item.id === id)?.file ?? ''
     : 'E:\\设备联调\\串口日志\\' + id + '\\当前会话\\serial.jsonl';
   const drawerPath = computed(() => pathFor(pathDevice.value));
@@ -183,7 +244,7 @@ function setup() {
     ? [
       '请读取以下设备的串口日志。',
       ...chosenAgentRanges.value.map((range) => [
-        '设备 ' + range.port + ' · 会话 ' + range.session,
+        '设备 ' + range.label + ' · 会话 ' + range.session,
         '日志文件 ' + range.path,
         range.custom
           ? '只读取 #' + range.from + ' 到 #' + range.to + '（含首尾）。使用 jimi-serial-logs：--after '
@@ -197,7 +258,8 @@ function setup() {
     devices: '全部设备', compare: '选择对照设备', agent: '给 Agent 看', path: '日志位置', 'log-search': '搜索本次会话',
   })[drawer.value]);
   const drawerDescription = computed(() => ({
-    devices: '切换设备时，其他会话继续采集。', compare: '选择要在第二栏显示的设备。',
+    devices: isDesktop ? '显示 Windows 当前识别的串口。切换设备时，其他会话继续采集。' : '切换设备时，其他会话继续采集。',
+    compare: '选择要在第二栏显示的设备。',
     agent: '默认读取本次会话的全部日志。需要时可以指定范围。',
     'log-search': logSearch.value ? logSearch.value.port + ' · ' + logSearch.value.session : '',
     path: isDesktop ? '当前设备的会话文件。' : '当前设备的会话文件。以下是预览路径。',
@@ -215,9 +277,16 @@ function setup() {
     lastFlash.value = device.id;
     feedback.value = '烧录演示完成，已恢复 ' + device.id + ' 监控。';
   });
-  const tools = useToolsPreview(selectPage, flashFlow.catalog, copyText);
+  const tools = useToolsPreview(selectPage, flashFlow.catalog, copyText, firmwareFlashCount);
   const settings = useDesktopSettings();
+  const phoneMirror = usePhoneMirror();
+  const visiblePages = computed(() => pages.filter((item) => item.id !== 'mirror' || phoneMirror.mirror.state?.enabled));
+  const firstRunGuide = useFirstRunGuide();
   watch(page, (value) => { if (value === 'settings') settings.loadSettings(); });
+  watch(page, (value) => { if (value === 'mirror') phoneMirror.mirrorAction(); });
+  watch(() => phoneMirror.mirror.state?.enabled, (enabled) => {
+    if (enabled === false && page.value === 'mirror') selectPage('plugins');
+  });
   function refreshVisibleFirmware() {
     if (!document.hidden && (page.value === 'library' || page.value === 'flash')) tools.syncFirmware();
   }
@@ -231,14 +300,96 @@ function setup() {
   const flashItems = computed(() => {
     const all = flashFlow.cloudImages.value ?? flashFlow.catalog;
     const term = flashSearch.value.trim().toLowerCase();
-    return term ? all.filter((image) => [image.name, image.originalName, image.note, image.remark].some((value) => value?.toLowerCase().includes(term))) : all;
+    return all.filter((image) => (
+      (!flashHistory.value || matchesFlashHistory(flashHistory.value, firmwareFlashCount(image.id)))
+      && (!term || [image.name, image.originalName, image.note, image.remark].some((value) => value?.toLowerCase().includes(term)))
+    ));
   });
   const flashPageSize = 8;
   const flashPageCount = computed(() => Math.max(1, Math.ceil(flashItems.value.length / flashPageSize)));
   const displayedFlashItems = computed(() => flashItems.value.slice((flashPage.value - 1) * flashPageSize, flashPage.value * flashPageSize));
-  watch(flashSearch, () => { flashPage.value = 1; });
+  watch([flashSearch, flashHistory], () => { flashPage.value = 1; }, { flush: 'sync' });
+  watch(flashHistory, (filter) => {
+    if (!matchesFlashHistory(filter, firmwareFlashCount(flashFlow.flash.firmwareId))) {
+      flashFlow.flash.firmwareId = '';
+      flashFlow.flash.warning = '';
+    }
+  });
   watch(flashPageCount, (count) => { flashPage.value = Math.min(flashPage.value, count); });
-  const flashBusy = computed(() => flashFlow.flashBusy.value || desktopFlashing.value);
+  const flashBusy = computed(() => flashFlow.flashBusy.value || Boolean(submittingPort.value));
+  const isActiveJob = (job) => ['prepare', 'writing', 'verify', 'restore'].includes(job?.phase);
+  const activeFlashJobs = computed(() => flashJobs.value.filter(isActiveJob));
+  const flashResults = computed(() => flashJobs.value.filter((job) => !isActiveJob(job)));
+  const flashJobsForDisplay = computed(() => showFlashResults.value
+    ? [...activeFlashJobs.value, ...flashResults.value] : activeFlashJobs.value);
+  const pendingFlashNotices = computed(() => flashResults.value.filter((job) => flashNoticeIds.has(job.id)));
+  const backgroundFlashJobs = computed(() => page.value === 'flash' ? [] : activeFlashJobs.value);
+  const taskNoticeJobs = computed(() => [...backgroundFlashJobs.value, ...pendingFlashNotices.value]);
+  let loadedFlashResults = false;
+
+  watch(flashResults, (results, previous) => {
+    for (const job of previous) {
+      if (!results.some((result) => result.id === job.id)) hideFlashNotice(job.id);
+    }
+    if (!loadedFlashResults) {
+      loadedFlashResults = true;
+      return;
+    }
+    for (const job of results) {
+      if (previous.some((result) => result.id === job.id)) continue;
+      flashNoticeIds.add(job.id);
+      flashNoticeTimers.set(job.id, setTimeout(() => hideFlashNotice(job.id), job.phase === 'failed' ? 12_000 : 6_000));
+    }
+  });
+  watch(() => taskNoticeJobs.value.length, (count) => { if (!count) taskNoticeExpanded.value = false; });
+
+  watch([() => flashFlow.flash.source, () => flashFlow.flash.firmwareId, () => flashFlow.flash.localFile,
+    () => flashFlow.flash.segments.length], () => { autoReturnJob.value = null; }, { flush: 'sync' });
+
+  function flashPhase(job) {
+    return { prepare: '准备固件', writing: '写入中', verify: '校验 Flash', restore: '恢复监控',
+      complete: '烧录完成', failed: job.verified ? '校验通过 · 后续操作失败' : '烧录失败' }[job.phase];
+  }
+
+  function portIsFlashing(port) {
+    return Boolean(port) && (isDesktop ? port === submittingPort.value || activeFlashJobs.value.some((job) => job.port === port)
+      : flashBusy.value && port === flashFlow.flash.target?.id);
+  }
+
+  function hideFlashNotice(id) {
+    clearTimeout(flashNoticeTimers.get(id));
+    flashNoticeTimers.delete(id);
+    flashNoticeIds.delete(id);
+  }
+
+  function dismissFlashNotice() {
+    for (const id of flashNoticeTimers.keys()) hideFlashNotice(id);
+    taskNoticeExpanded.value = false;
+  }
+
+  function openFlashTasks() {
+    selectPage('flash');
+    showFlashResults.value = Boolean(pendingFlashNotices.value.length);
+    dismissFlashNotice();
+  }
+
+  function toggleFlashResults() {
+    showFlashResults.value = !showFlashResults.value;
+    if (showFlashResults.value) dismissFlashNotice();
+  }
+
+  function firmwareFlashCount(id) {
+    if (!isDesktop || firmwareFlashRecords.value === null) return null;
+    if (!Object.hasOwn(firmwareFlashRecords.value, id)) return 0;
+    const record = firmwareFlashRecords.value[id];
+    return typeof record === 'number' ? record : record.count;
+  }
+
+  function firmwareLastFlash(id) {
+    const record = firmwareFlashRecords.value?.[id];
+    const time = firmwareTime(record?.verified_at, true);
+    return time && record.port ? `上次烧录 ${time} · ${record.port}` : '';
+  }
 
   let pollTimer;
   let firmwareTimer;
@@ -248,6 +399,12 @@ function setup() {
     polling = true;
     try {
       const state = await desktopCall('state');
+      firmwareFlashRecords.value = state.firmwareFlashRecords ?? null;
+      const jobs = state.flashJobs ?? (state.job?.id ? [state.job] : []);
+      for (const job of jobs) {
+        if (job.id >= recentlyStarted.get(job.port)?.id) recentlyStarted.delete(job.port);
+      }
+      flashJobs.value = [...recentlyStarted.values(), ...jobs.filter((job) => !recentlyStarted.has(job.port))];
       const existing = new Map(devices.value.map((device) => [device.id, device]));
       devices.value = state.devices.map((item) => {
         const prior = existing.get(item.id) ?? { id: item.id, name: item.id, lines: [], follow: true, search: '', searchOpen: false };
@@ -261,9 +418,25 @@ function setup() {
           clearedAt: changed ? '' : prior.clearedAt,
         });
       });
-      if (!selectedId.value) selectedId.value = state.startup ?? '';
-      if (!compareId.value || !devices.value.some((item) => item.id === compareId.value && item.id !== selectedId.value)) {
-        compareId.value = devices.value.find((item) => item.id !== selectedId.value && item.online)?.id ?? '';
+      const connected = presentDevices.value;
+      if (!connected.some((item) => item.id === selectedId.value)) {
+        const fallback = connected.find((item) => item.id === state.startup && !selectedId.value)
+          ?? connected.find((item) => item.online && !portIsFlashing(item.id));
+        if (selectedId.value !== (fallback?.id ?? '')) selectDevice(fallback?.id ?? '');
+      }
+      if (!connected.some((item) => item.id === compareId.value && item.id !== selectedId.value)) {
+        compareId.value = connected.find((item) => item.id !== selectedId.value && item.online)?.id ?? '';
+        if (!compareId.value) compare.value = false;
+      }
+      if (!flashBusy.value && flashFlow.flash.step === 'prepare' && flashFlow.flash.target
+          && !connected.some((item) => item.id === flashFlow.flash.target.id)) {
+        flashFlow.chooseFlashTarget(null);
+      }
+      const returnJob = flashResults.value.find((job) => job.id === autoReturnJob.value);
+      if (returnJob) {
+        autoReturnJob.value = null;
+        if (returnJob.phase === 'complete' && page.value === 'flash' && !activeFlashJobs.value.length
+            && returnJobDevice(returnJob)) openJobMonitor(returnJob);
       }
       for (const device of shownDevices.value) {
         const cursor = logCursor(device);
@@ -272,23 +445,6 @@ function setup() {
         if (!device.follow || result.session !== device.session) continue;
         const newLines = result.lines.filter((line) => line.seq > logCursor(device));
         if (newLines.length) device.lines = [...device.lines, ...newLines.map(displayLine)].slice(-400);
-      }
-      if (desktopFlashing.value && desktopJobId.value !== null && desktopJobId.value === state.job.id) {
-        desktopJob.value = state.job;
-        if (state.job.phase === 'writing' || state.job.phase === 'restore') flashFlow.flash.step = state.job.phase;
-        else if (state.job.phase === 'complete') {
-          desktopFlashing.value = false;
-          flashFlow.flash.step = 'complete';
-          selectDevice(state.job.port);
-          readingMode.value = 'raw';
-          page.value = 'serial';
-          lastFlash.value = state.job.port;
-          feedback.value = state.job.message;
-        } else if (state.job.phase === 'failed') {
-          desktopFlashing.value = false;
-          flashFlow.flash.step = 'prepare';
-          flashFlow.flash.warning = state.job.message;
-        }
       }
     } catch (error) {
       feedback.value = error.message;
@@ -301,6 +457,7 @@ function setup() {
     firmwareTimer = setInterval(refreshVisibleFirmware, 30_000);
     if (!isDesktop) return;
     document.title = '芯工坊 Studio';
+    phoneMirror.mirrorAction();
     refreshDesktop();
     pollTimer = setInterval(refreshDesktop, 850);
   });
@@ -308,10 +465,15 @@ function setup() {
     document.removeEventListener('visibilitychange', refreshVisibleFirmware);
     clearInterval(firmwareTimer);
     clearInterval(pollTimer);
+    dismissFlashNotice();
   });
 
   function selectPage(id) {
-    if (flashBusy.value) return;
+    if (!isDesktop && flashBusy.value) return;
+    if (id !== 'flash') {
+      autoReturnJob.value = null;
+      showFlashResults.value = false;
+    }
     page.value = id;
     demoNotice.value = '';
     toolSearch.value = '';
@@ -325,45 +487,74 @@ function setup() {
   }
 
   function openFlash(device, firmware) {
-    if (!flashFlow.prepareFlash(device)) return;
-    if (firmware && (flashFlow.cloudImages.value ?? flashFlow.catalog).some((item) => item.id === firmware.id)) {
-      flashFlow.flash.firmwareId = firmware.id;
+    if (flashBusy.value) {
+      selectPage('flash');
+      return;
     }
+    autoReturnJob.value = null;
+    if (!flashFlow.prepareFlash(portIsFlashing(device?.id) ? null : device)) return;
     localImage.value = null;
     flashSearch.value = '';
     flashPage.value = 1;
     flashTargetOpen.value = false;
     lastFlash.value = '';
     selectPage('flash');
+    if (!firmware) return;
+    if (!matchesFlashHistory(flashHistory.value, firmwareFlashCount(firmware.id))) flashHistory.value = '';
+    const index = flashItems.value.findIndex((item) => item.id === firmware.id);
+    if (index < 0) return;
+    flashFlow.flash.firmwareId = firmware.id;
+    flashPage.value = Math.floor(index / flashPageSize) + 1;
+    nextTick(() => {
+      if (page.value === 'flash' && flashFlow.flash.firmwareId === firmware.id) {
+        document.getElementById('flash-firmware-' + firmware.id)?.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  }
+
+  function openFlashPage() {
+    if (page.value === 'flash' || (isDesktop && (flashBusy.value || flashFlow.flash.target || flashFlow.flashImage.value))) {
+      selectPage('flash');
+    } else {
+      openFlash(selected.value);
+    }
   }
 
   function chooseFlashPort(id) {
-    flashFlow.chooseFlashTarget(devices.value.find((device) => device.id === id));
+    if (portIsFlashing(id)) return;
+    autoReturnJob.value = null;
+    flashFlow.chooseFlashTarget(presentDevices.value.find((device) => device.id === id));
     flashTargetOpen.value = false;
   }
 
   function toggleCompare() {
-    if (compareId.value === selectedId.value) {
-      compareId.value = devices.value.find((item) => item.id !== selectedId.value).id;
+    if (!presentDevices.value.some((item) => item.id === compareId.value && item.id !== selectedId.value)) {
+      compareId.value = presentDevices.value.find((item) => item.id !== selectedId.value)?.id ?? '';
     }
-    compare.value = !compare.value;
+    compare.value = Boolean(compareId.value) && !compare.value;
   }
 
   function closeDrawer(open) {
-    if (!open) drawer.value = '';
+    if (!open) {
+      drawer.value = '';
+      nameDraft.value = null;
+    }
   }
 
   async function pickFromDrawer(id) {
+    const device = presentDevices.value.find((item) => item.id === id);
+    if (!device) return;
     if (drawer.value === 'compare') compareId.value = id;
     else selectDevice(id);
     drawer.value = '';
+    nameDraft.value = null;
     if (isDesktop) {
-      const device = devices.value.find((item) => item.id === id);
-      if (device?.present && !device.online) await serialAction('connect', device);
+      if (!device.online) await serialAction('connect', device);
     }
   }
 
   async function serialAction(action, device) {
+    if (portIsFlashing(device.id) && ['connect', 'reconnect', 'disconnect', 'reset'].includes(action)) return;
     const connecting = action === 'connect' || action === 'reconnect';
     if (connecting && (device.connectSubmitting || ['connecting', 'stopping'].includes(device.status))) return;
     if (connecting) {
@@ -399,7 +590,7 @@ function setup() {
   async function sendSerialCommand() {
     const device = selected.value;
     const draft = txDraft.value;
-    if (!isDesktop || !device.online || device.reconnecting || !draft?.text || draft.busy) return;
+    if (!isDesktop || !device.online || portIsFlashing(device.id) || device.reconnecting || !draft?.text || draft.busy) return;
     draft.busy = true;
     const text = draft.text;
     try {
@@ -413,24 +604,48 @@ function setup() {
     finally { draft.busy = false; }
   }
 
-  async function restoreFlashMonitor() {
-    const device = flashFlow.flash.target;
-    if (!device || flashBusy.value) return;
-    try {
-      await desktopCall('restore-monitor', {port:device.id, mac:flashFlow.flash.expectedMac});
-      await refreshDesktop();
-      selectDevice(device.id);
-      page.value = 'serial';
-      feedback.value = `已恢复 ${device.id} 监控。`;
-    } catch (error) { flashFlow.flash.warning = error.message; }
+  function returnJobDevice(job) {
+    return presentDevices.value.find((device) => device.id === job.port && device.mac === job.mac);
   }
 
-  async function openFlashReports() {
-    try { await desktopCall('flash-reports', {}); }
-    catch (error) { flashFlow.flash.warning = error.message; }
+  function openJobMonitor(job) {
+    if (!returnJobDevice(job)) return;
+    taskNoticeExpanded.value = false;
+    selectDevice(job.port);
+    readingMode.value = 'raw';
+    selectPage('serial');
+  }
+
+  function canRestoreFlash(job) {
+    const device = returnJobDevice(job);
+    return job.phase === 'failed' && (job.verified || job.monitorReleased)
+      && device && !device.online && !portIsFlashing(job.port);
+  }
+
+  async function restoreFlashMonitor(job) {
+    if (!canRestoreFlash(job) || restoringPorts.has(job.port)) return;
+    restoringPorts.add(job.port);
+    flashTaskError.value = '';
+    try {
+      await desktopCall('restore-monitor', { port: job.port, mac: job.mac });
+      await refreshDesktop();
+      openJobMonitor(job);
+      feedback.value = `已恢复 ${job.port} 监控。`;
+    } catch (error) { flashTaskError.value = `${job.port}：${error.message}`; }
+    finally { restoringPorts.delete(job.port); }
+  }
+
+  async function openFlashReports(job) {
+    flashTaskError.value = '';
+    try { await desktopCall('flash-reports', job ? { id: job.id } : {}); }
+    catch (error) { flashTaskError.value = error.message; }
   }
 
   function connectionState(device) {
+    if (portIsFlashing(device.id)) {
+      const job = activeFlashJobs.value.find((job) => job.port === device.id);
+      return job ? flashPhase(job) : '正在准备固件';
+    }
     if (device.reconnecting) return '正在重连';
     if (device.resetting || device.resetSubmitting) return '复位中';
     if (device.connectSubmitting || device.status === 'connecting') return '正在连接';
@@ -508,7 +723,7 @@ function setup() {
 
   async function writeFirmware() {
     const state = flashFlow.flash;
-    if (flashBusy.value || pickingImage.value || state.step !== 'prepare') return;
+    if (flashBusy.value || portIsFlashing(state.target?.id) || pickingImage.value || state.step !== 'prepare') return;
     flashFlow.checkFlash();
     if (state.step !== 'target') return;
     if (!isDesktop) {
@@ -524,9 +739,12 @@ function setup() {
     let image = '';
     let offset = '';
     const parts = [];
-    desktopJobId.value = null;
-    desktopJob.value = null;
-    desktopFlashing.value = true;
+    const { id: port } = state.target;
+    const mac = state.expectedMac;
+    const firmwareName = flashFlow.flashImage.value?.name ?? '';
+    const returnAfter = !activeFlashJobs.value.length;
+    autoReturnJob.value = null;
+    submittingPort.value = port;
     try {
       if (state.source === 'local' && state.segments.length) {
         for (const part of state.segments) {
@@ -539,16 +757,21 @@ function setup() {
         if (!file) throw new Error('请重新选择固件。');
         image = file.image ?? (await desktopCall('stage', file, { 'X-Image-Suffix': 'zip' })).image;
       }
-      const job = await desktopCall('flash', { port: state.target.id, mac: state.expectedMac, image, offset, parts,
+      const job = await desktopCall('flash', { port, mac, firmwareName, image, offset, parts,
         firmware: state.source === 'library' ? state.firmwareId : '' });
-      desktopJobId.value = job.id;
-      state.step = 'writing';
+      if (!flashJobs.value.some((item) => item.id === job.id)) {
+        const pending = { id: job.id, phase: 'prepare', port, mac, firmwareName, message: '正在准备固件' };
+        recentlyStarted.set(port, pending);
+        flashJobs.value = [pending, ...flashJobs.value.filter((item) => item.port !== port)];
+      }
+      state.step = 'prepare';
+      flashFlow.chooseFlashTarget(null);
+      if (returnAfter && page.value === 'flash') autoReturnJob.value = job.id;
       refreshDesktop();
     } catch (error) {
-      desktopFlashing.value = false;
       state.step = 'prepare';
       state.warning = error.message;
-    }
+    } finally { submittingPort.value = ''; }
   }
 
   function toggleSearch(device) {
@@ -733,7 +956,7 @@ function setup() {
       const path = pathFor(device.id);
       if (!path) return [];
       const latest = device.seq ?? device.lines.at(-1)?.seq ?? 0;
-      return [{ port: device.id, session: device.session ?? '预览会话', path, latest,
+      return [{ port: device.id, label: isDesktop ? deviceLabel(device) : device.id, session: device.session ?? '预览会话', path, latest,
         from: 1, to: latest, include: true, custom: false }];
     });
     question.value = compareDevice.value
@@ -741,7 +964,7 @@ function setup() {
       : '请帮我看刚才发生了什么。如果有异常，请引用时间和日志序号。';
     copyStatus.value = '';
     drawer.value = 'agent';
-    if (isDesktop) desktopCall('agent-grant').then(result => { agentGrant.value=result.target; }).catch(error => { copyStatus.value=error.message; });
+    if (isDesktop) setAgentGrant(false, true);
   }
 
   function toggleAgentRange(range) {
@@ -756,12 +979,23 @@ function setup() {
     Object.assign(range, { from: 1, to: range.latest, custom: true });
   }
 
-  async function setAgentGrant(revoke = false) {
+  async function setAgentGrant(revoke = false, automatic = false) {
+    if (agentGrantBusy.value) return;
+    const device = selected.value;
+    agentGrantBusy.value = true;
     try {
-      const device = selected.value;
-      agentGrant.value = (await desktopCall('agent-grant', {revoke, port:device.id, mac:device.mac})).target;
-      copyStatus.value = revoke ? '已撤销 Agent 烧录授权。' : `已授权 Agent 烧录 ${device.id}，有效期为本次应用运行。`;
-    } catch (error) { copyStatus.value = error.message; }
+      const response = automatic && (!device.mac || !device.present)
+        ? await desktopCall('agent-grant')
+        : await desktopCall('agent-grant', { revoke, automatic, port: device.id, mac: device.mac });
+      agentGrant.value = response.targets ?? Object.fromEntries(response.target ? [response.target] : []);
+      if (!automatic) {
+        copyStatus.value = revoke ? '已撤销 Agent 烧录授权。' : `已授权 Agent 烧录 ${device.id}，有效期为本次应用运行。`;
+      }
+    } catch (error) {
+      copyStatus.value = error.message;
+    } finally {
+      agentGrantBusy.value = false;
+    }
   }
 
   async function copyAgent() {
@@ -817,17 +1051,20 @@ function setup() {
   }
 
   return {
-    isDesktop, devices, pages, page, selectedId, compareId, compare, focusMode, readingMode, feedback, lastFlash, drawer, question,
+    ...firstRunGuide,
+    presetAddresses, flashHistoryOptions, flashHistory, firmwareFlashRecords,
+    isDesktop, devices, presentDevices, deviceChoices, pages, visiblePages, page, selectedId, compareId, compare, focusMode, readingMode, feedback, lastFlash, drawer, question,
     copyStatus, toolSearch, demoNotice, flashDevice, curl, selected, compareDevice, shownDevices,
     pinnedDevices, currentPage, onlineCount, drawerPath, agentPrompt, agentRanges, agentCanCopy, validAgentRange, toggleAgentRange, drawerTitle, drawerDescription, searchedTools,
     logSearch, openLogSearch, searchSession,
-    selectPage, selectDevice, toggleCompare, closeDrawer, pickFromDrawer, toggleSearch, filteredLines, visibleReadingLines, onLogScroll, toggleLogFollow, unseenLogs, clearDisplayLogs, openFlash, chooseFlashPort,
+    selectPage, selectDevice, toggleCompare, closeDrawer, pickFromDrawer, toggleSearch, filteredLines, visibleReadingLines, onLogScroll, toggleLogFollow, unseenLogs, clearDisplayLogs, openFlash, openFlashPage, chooseFlashPort,
     openAgent, copyAgent, copyAgentGuide, agentGuide, agentGuideCopy, copyLogs, copySelectedLogs, openPath, copyPath, demonstrate, resetDevice, exportLogs, connectionState, connectSelected, connectionHelp,
     ...flashFlow,
     ...tools,
     ...settings,
-    baudRates, deviceBaud, changeBaud, txDraft, previousSerialCommand, sendSerialCommand, restoreFlashMonitor, openFlashReports, agentGrant, setAgentGrant,
-    flashBusy, displayedFlashItems, flashSearch, flashPage, flashPageCount, flashTargetOpen, localImage, firmwareSize, firmwareTime, desktopJob, pickDesktopImage, pickingImage, addLocalFiles, clearLocalFiles, writeFirmware, serialAction,
+    ...phoneMirror,
+    baudRates, deviceBaud, changeBaud, deviceLabel, nameDraft, editDeviceName, saveDeviceName, txDraft, previousSerialCommand, sendSerialCommand, restoreFlashMonitor, openFlashReports, agentGrant, agentGrantBusy, setAgentGrant,
+    flashBusy, activeFlashJobs, flashResults, flashJobsForDisplay, showFlashResults, toggleFlashResults, backgroundFlashJobs, taskNoticeJobs, taskNoticeExpanded, flashTaskError, flashPhase, dismissFlashNotice, openFlashTasks, portIsFlashing, returnJobDevice, openJobMonitor, canRestoreFlash, restoringPorts, displayedFlashItems, flashSearch, flashPage, flashPageCount, flashTargetOpen, localImage, firmwareSize, firmwareTime, firmwareFlashCount, firmwareLastFlash, pickDesktopImage, pickingImage, addLocalFiles, clearLocalFiles, writeFirmware, serialAction,
   };
 }
 

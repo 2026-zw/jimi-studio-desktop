@@ -71,27 +71,29 @@ pub fn prepare_directory(path: &Path) -> io::Result<()> {
 pub fn save_directory(settings: Option<&Path>, root: &Path) -> io::Result<()> {
     prepare_directory(root)?;
     if let Some(settings) = settings {
-        prepare_directory(settings.parent().expect("settings directory"))?;
-        let temporary = settings.with_extension(format!(
-            "{}.{}.tmp",
-            std::process::id(),
-            chrono::Local::now().format("%Y%m%d%H%M%S%9f")
-        ));
-        let write_and_replace = (|| {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
-            file.write_all(root.as_os_str().to_string_lossy().as_bytes())?;
-            drop(file);
-            fs::rename(&temporary, settings)
-        })();
-        if write_and_replace.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        write_and_replace?;
+        write_config(settings, root.as_os_str().to_string_lossy().as_bytes())?;
     }
     Ok(())
+}
+
+pub fn write_config(settings: &Path, contents: &[u8]) -> io::Result<()> {
+    prepare_directory(settings.parent().expect("settings directory"))?;
+    let temporary = settings.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        chrono::Local::now().format("%Y%m%d%H%M%S%9f")
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temporary, settings));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 #[cfg(test)]

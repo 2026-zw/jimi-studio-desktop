@@ -8,6 +8,12 @@
 
 烧录先检查 Python、esptool 版本、固件文件及分段，预检通过后才暂停目标串口监控。按 Base MAC 核对实机，写入校验后恢复同一设备。进度和报告保存在本机。写入失败与恢复监控失败分别提示，恢复按钮只重连原设备。烧录使用 ESP-IDF 的 Python 和 esptool 4.x，可用 `JIMI_STUDIO_PYTHON` 指定 Python 路径。
 
+不同 COM 口可以同时烧录，各自选择固件。切换到其他页面后，右下角会显示后台烧录状态。烧录任务里的「定位报告」会选中该次本机报告文件。「设置 → 清理历史文件」可以分别检查旧串口日志和烧录报告，确认后再删除。
+
+烧录期间可切到「监控」并选择其他串口，侧栏的「烧录」可打开当前任务。任务结束后短暂显示结果，随后自动收起。可从烧录页的「最近烧录」回看任务并定位报告。
+
+在侧栏「插件」打开安卓投屏开关后，侧栏会显示「安卓投屏」。投屏通过局域网连接 Android 11 及以上设备，需要 scrcpy 和 ADB。可在「投屏依赖」复用本机 scrcpy、下载依赖或导入官方 ZIP，再按手机的「无线调试」提示配对并填写连接地址。
+
 在「烧录」选择「固件库」或「本地文件」。本地可以添加一个或多个 BIN，并为每个文件填写 4 KiB 对齐的十六进制地址。也可选择 ZIP，根目录中的 `jimi-manifest.json` 指定每个 BIN 的文件名及写入地址。
 
 ```json
@@ -38,7 +44,7 @@
 
 从「API 文档 → 复制给 Agent」可复制一段带 [桌面端 Skill 链接](.agents/skills/jimi-studio-desktop/SKILL.md) 的提示词，粘贴后即可让 Agent 在线读取使用说明。
 
-需要 Agent 导入和烧录时，保持桌面端打开，并在「给 Agent 看」中授权所选设备。Codex 可注册随包的标准输入输出 MCP 程序，例如 `codex mcp add jimi-studio -- E:\芯工坊\jimi-studio-agent.exe`。Agent 可在本机依次调用 `devices_list`、`firmware_import`、`flash_start` 和 `flash_status`。烧录成功后，可通过 `logs_position` 获取监控会话的路径和最新序号。MCP 和桌面端共用同一 Windows 本机管道，日志正文始终由本机日志文件保存，工具的日志定位结果只含元数据。
+需要 Agent 导入和烧录时，保持桌面端打开。「给 Agent 看」默认授权当前选中的设备，授权绑定 COM 口和 Base MAC。多台设备可以分别授权和撤销，撤销后在本次运行中可手动重新授权。Codex 可注册随包的标准输入输出 MCP 程序，例如 `codex mcp add jimi-studio -- E:\芯工坊\jimi-studio-agent.exe`。Agent 从 `devices_list` 的 `authorized_targets` 获取授权目标，通过 `firmware_import` 暂存固件，逐台用 `flash_start` 提交，再按各自的任务 ID 调用 `flash_status`。烧录成功后，可通过 `logs_position` 获取监控会话的路径和最新序号。MCP 和桌面端共用同一 Windows 本机管道，日志正文始终由本机日志文件保存，工具的日志定位结果只含元数据。
 
 Agent 可使用同次构建生成的 `jimi-serial-logs.exe` 查看会话和读取日志。该工具只读取本机文件。`sessions` 返回带 `schema_version` 的 JSON，包括设备、启动时间、状态、`session_id` 和 `log_file`。`--port` 只选择当前目录下该端口正在采集的会话。需要补读历史会话时，使用 `sessions` 返回的 `log_file`。在目录切换后，可用 `--root` 指定之前的目录。
 

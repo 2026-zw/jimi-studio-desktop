@@ -1,7 +1,7 @@
 import { computed, reactive, ref, watch } from 'vue';
 import { API_CATEGORIES, API_ITEMS, STUDIO_ORIGIN } from '../shared/api-data';
 import { httpMethods, parseCurl } from '../shared/curl';
-import { catalogPreviewUrl, useCatalogPreview } from './catalog-preview';
+import { catalogPreviewUrl, matchesFlashHistory, useCatalogPreview } from './catalog-preview';
 import { isDesktop, sendHttpRequest } from './desktop-preview';
 
 const firmwarePageSizes = [10, 20, 50, 100];
@@ -15,7 +15,7 @@ function loadFirmwarePageSize() {
   return 20;
 }
 
-export function useToolsPreview(selectPage, catalog, copyText) {
+export function useToolsPreview(selectPage, catalog, copyText, flashCount) {
   const catalogState = useCatalogPreview();
   const firmwares = ref([
     ...catalog.map((image) => ({
@@ -36,6 +36,7 @@ export function useToolsPreview(selectPage, catalog, copyText) {
   const fwProduct = ref('');
   const fwProductSearch = ref('');
   const fwMode = ref('');
+  const fwFlashHistory = ref('');
   const fwDateStart = ref('');
   const fwDateEnd = ref('');
   const fwFilterOpen = ref(false);
@@ -60,7 +61,7 @@ export function useToolsPreview(selectPage, catalog, copyText) {
     .filter((item) => item.deleted === (fwView.value === 'trash'))
     .map((item) => item.product).filter(Boolean))].sort());
   const fwFilteredProducts = computed(() => fwProducts.value.filter((product) => product.toLowerCase().includes(fwProductSearch.value.trim().toLowerCase())));
-  const fwFilterCount = computed(() => Number(Boolean(fwProduct.value)) + Number(Boolean(fwMode.value)) + Number(Boolean(fwDateStart.value || fwDateEnd.value)));
+  const fwFilterCount = computed(() => [fwProduct.value, fwMode.value, fwDateStart.value || fwDateEnd.value, fwFlashHistory.value].filter(Boolean).length);
   const fwTrashCount = computed(() => libraryRows.value.filter((item) => item.deleted).length);
   const fwCanManage = isDesktop || !catalogState.live;
   const fwRows = computed(() => {
@@ -71,6 +72,7 @@ export function useToolsPreview(selectPage, catalog, copyText) {
       (!fwMode.value || item.mode === fwMode.value) &&
       (!fwDateStart.value || item.date >= fwDateStart.value) &&
       (!fwDateEnd.value || Boolean(item.date) && item.date <= fwDateEnd.value) &&
+      (!fwFlashHistory.value || matchesFlashHistory(fwFlashHistory.value, flashCount(item.id))) &&
       (!catalogState.onlyFavorites.value || catalogState.favorites.value.has(item.id)) &&
       (!term || [item.name, item.product, item.mode, item.remark, item.originalName].some((value) =>
         typeof value === 'string' && value.toLowerCase().includes(term))));
@@ -80,7 +82,7 @@ export function useToolsPreview(selectPage, catalog, copyText) {
   const visibleSelection = computed(() => fwRows.value.filter((item) => fwSelection.value.includes(item.id)).map((item) => item.id));
   const fwPageSelected = computed(() => fwPageRows.value.filter((row) => fwSelection.value.includes(row.id)).length);
 
-  watch([fwSearch, fwProduct, fwMode, fwDateStart, fwDateEnd, fwView, catalogState.onlyFavorites], () => {
+  watch([fwSearch, fwProduct, fwMode, fwDateStart, fwDateEnd, fwFlashHistory, fwView, catalogState.onlyFavorites], () => {
     fwPage.value = 1;
     fwSelection.value = [];
   });
@@ -99,6 +101,7 @@ export function useToolsPreview(selectPage, catalog, copyText) {
   }
 
   function clearFwFilters() {
+    fwFlashHistory.value = '';
     fwProduct.value = '';
     fwProductSearch.value = '';
     fwMode.value = '';
@@ -438,7 +441,7 @@ export function useToolsPreview(selectPage, catalog, copyText) {
 
   return {
     firmwares, fwView, fwSearch, fwProduct, fwSelection, fwEditor, fwDraft, fwNotice, fwError,
-    fwProducts, fwFilteredProducts, fwProductSearch, fwMode, fwDateStart, fwDateEnd, fwFilterOpen, fwFilterCount,
+    fwProducts, fwFilteredProducts, fwProductSearch, fwMode, fwDateStart, fwDateEnd, fwFlashHistory, fwFilterOpen, fwFilterCount,
     fwRows, fwPage, fwPageSize, fwPageCount, fwPageRows, fwPageSizeOpen, firmwarePageSizes, changeFirmwarePageSize,
     fwCatalogCount, fwFavoriteCount, fwTrashCount, libraryRows,
     fwCanManage, fwBusy, fwMove, fwPurge, fwFailures, visibleSelection, fwPageSelected, toggleFirmwarePage, selectFilteredFirmware, requestTrashClear, clearTrash,

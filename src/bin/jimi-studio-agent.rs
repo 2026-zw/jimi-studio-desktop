@@ -19,7 +19,7 @@ fn tools() -> Value {
         tool("devices_list", "列出本机芯工坊设备、串口状态和已授权目标。", json!({}), &[], true),
         tool("firmware_import", "将本机 BIN 或带清单的 ZIP 导入芯工坊暂存，返回 image ID。", json!({"path":{"type":"string","description":"本机固件的绝对路径"}}), &["path"], false),
         tool("flash_start", "烧录到桌面端已经授权的串口和 Base MAC。成功会恢复同设备监控。立即返回任务 ID，使用 flash_status 查询。", json!({"port":{"type":"string"},"mac":{"type":"string"},"image":{"type":"string"},"offset":{"type":"string","description":"单 BIN 写入地址，例如 0x20000，ZIP 使用清单"}}), &["port","mac","image"], false),
-        tool("flash_status", "读取当前烧录任务进度、验证结果、报告路径和恢复后的监控会话。", json!({"id":{"type":"integer","minimum":1}}), &["id"], true),
+        tool("flash_status", "按 flash_start 返回的任务 ID 读取对应设备的进度、校验结果、报告路径和恢复后的监控会话。", json!({"id":{"type":"integer","minimum":1}}), &["id"], true),
         tool("logs_position", "读取本机监控状态、会话 ID、最新序号和日志路径。响应只含元数据。", json!({"port":{"type":"string"}}), &["port"], true),
     ]})
 }

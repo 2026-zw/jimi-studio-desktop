@@ -4,6 +4,7 @@ mod backend;
 mod capture;
 mod http_tester;
 mod maintenance;
+mod mirror;
 mod studio;
 mod studio_http;
 mod update;

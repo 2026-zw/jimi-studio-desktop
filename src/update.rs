@@ -52,7 +52,25 @@ fn evaluate(location: &str) -> io::Result<Value> {
 pub fn check() -> io::Result<Value> {
     let (status, location) = crate::http_tester::github_release(REPO)?;
     match (status, location) {
-        (301 | 302 | 303 | 307 | 308, Some(location)) => evaluate(&location),
+        (301 | 302 | 303 | 307 | 308, Some(location)) => {
+            let mut update = evaluate(&location)?;
+            if let Some(tag) = update["latest"]
+                .as_str()
+                .filter(|_| update["available"] == true)
+            {
+                if let Ok(release) =
+                    crate::http_tester::github_release_metadata(REPO, &format!("tags/{tag}"))
+                {
+                    if release["tag_name"] == tag
+                        && release["draft"] == false
+                        && release["prerelease"] == false
+                    {
+                        update["notes"] = json!(crate::http_tester::release_notes(&release));
+                    }
+                }
+            }
+            Ok(update)
+        }
         (404, _) => Ok(json!({"current":CURRENT,"available":false,"unpublished":true})),
         _ => Err(io::Error::other(format!(
             "GitHub 检查更新失败（HTTP {status}）"

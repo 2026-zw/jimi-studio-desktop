@@ -5,11 +5,22 @@ import { isDesktop } from './desktop-preview';
 export const catalogPreviewUrl = 'http://127.0.0.1:4179/';
 const storageKey = 'jimi_firmware_favorites';
 const catalogDateTime = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' });
+const catalogDateMinute = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'short' });
 
-export function firmwareTime(value) {
+export const flashHistoryOptions = {
+  '': '全部',
+  flashed: '已烧录',
+  unflashed: '暂无记录',
+};
+
+export function matchesFlashHistory(filter, count) {
+  return !filter || (count !== null && (filter === 'flashed' ? count > 0 : count === 0));
+}
+
+export function firmwareTime(value, shortTime = false) {
   if (!value) return '';
   const date = new Date(value);
-  return Number.isNaN(date.valueOf()) ? '' : catalogDateTime.format(date);
+  return Number.isNaN(date.valueOf()) ? '' : (shortTime ? catalogDateMinute : catalogDateTime).format(date);
 }
 
 export function firmwareSize(bytes) {

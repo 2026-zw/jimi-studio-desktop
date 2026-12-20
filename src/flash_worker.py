@@ -58,6 +58,28 @@ def collect_parts(image, directory, start):
     return sorted(parts)
 
 
+def write_and_verify(chip, args, parts):
+    # esptool compares the returned digest with the exact bytes it wrote. Some ROMs
+    # can skip that check, so require a digest response for every padded segment.
+    pending = {(address, (length + 3) & ~3) for address, _, length in parts}
+    flash_md5sum = chip.flash_md5sum
+
+    def track_digest(address, size):
+        print(f"正在校验 Flash · 0x{address:X}", flush=True)
+        digest = flash_md5sum(address, size)
+        pending.discard((address, size))
+        return digest
+
+    chip.flash_md5sum = track_digest
+    try:
+        cmds.write_flash(chip, args)
+    finally:
+        chip.flash_md5sum = flash_md5sum
+    if pending:
+        addresses = ", ".join(f"0x{address:X}" for address, _ in sorted(pending))
+        raise ValueError(f"缺少 Flash 摘要校验结果：{addresses}")
+
+
 def run(config_path):
     config_path = pathlib.Path(config_path)
     config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -125,9 +147,7 @@ def run(config_path):
                     encrypt=False, encrypt_files=None, erase_all=False,
                 )
                 print("开始写入固件", flush=True)
-                cmds.write_flash(chip, args)
-                print("正在独立校验 Flash 读回摘要", flush=True)
-                cmds.verify_flash(chip, args)
+                write_and_verify(chip, args, parts)
                 print("Flash 校验通过", flush=True)
             chip.hard_reset()
             print("校验通过，设备已复位", flush=True)

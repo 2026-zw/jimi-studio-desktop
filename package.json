@@ -1,6 +1,6 @@
 {
   "name": "jimi-studio-desktop-ui",
-  "version": "0.1.10",
+  "version": "0.2.0",
   "private": true,
   "scripts": {
     "build": "node design/focus-preview/build.cjs --desktop",

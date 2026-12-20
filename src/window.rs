@@ -41,6 +41,32 @@ pub fn open_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub fn select_file(path: &Path) -> io::Result<()> {
+    if !path.is_file() {
+        return Err(io::Error::other("报告文件不存在，可能已被清理"));
+    }
+    let mut arguments = wide("/select,\"");
+    arguments.pop();
+    arguments.extend(path.as_os_str().encode_wide());
+    arguments.extend([u16::from(b'"'), 0]);
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            wide("open").as_ptr(),
+            wide("explorer.exe").as_ptr(),
+            arguments.as_ptr(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result <= 32 {
+        return Err(io::Error::other(format!(
+            "无法定位报告文件（错误 {result}）"
+        )));
+    }
+    Ok(())
+}
+
 const WM_CLOSE_FOR_UPDATE: u32 = WM_APP + 1;
 
 pub fn close_for_update(window: isize) -> io::Result<()> {

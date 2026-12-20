@@ -130,18 +130,18 @@ export function useDesktopSettings() {
     }
   }
 
-  async function inspectCleanup() {
+  async function inspectCleanup(reports = false) {
     if (!isDesktop || cleanupBusy.value) return;
     cleanupBusy.value = true;
     cleanupMessage.value = '';
     cleanupFailures.value = [];
     try {
       const days = Number(retentionDays.value);
-      const plan = await desktopCall('cleanup-preview', { days });
-      if (plan.entries.length) cleanupPlan.value = { ...plan, days };
-      else cleanupMessage.value = '当前目录没有符合条件的历史会话。';
+      const plan = await desktopCall('cleanup-preview', { days, reports });
+      if (plan.entries.length) cleanupPlan.value = { ...plan, days, reports };
+      else cleanupMessage.value = reports ? '没有符合条件的旧烧录报告。' : '没有符合条件的历史日志会话。';
     } catch (error) {
-      cleanupMessage.value = '无法检查待清理日志：' + error.message;
+      cleanupMessage.value = '无法检查待清理文件：' + error.message;
     } finally {
       cleanupBusy.value = false;
     }
@@ -153,11 +153,11 @@ export function useDesktopSettings() {
     cleanupPlan.value = null;
     cleanupBusy.value = true;
     try {
-      const result = await desktopCall('cleanup-logs', { days: plan.days, root: plan.root, entries: plan.entries });
-      cleanupMessage.value = `已清理 ${result.removed} 个会话` + (result.skipped ? `，跳过 ${result.skipped} 个状态已变化的会话` : '') + (result.failed.length ? `，失败 ${result.failed.length} 个` : '') + '。';
+      const result = await desktopCall('cleanup-logs', { days: plan.days, root: plan.root, entries: plan.entries, reports: plan.reports });
+      cleanupMessage.value = `已清理 ${result.removed} ${plan.reports ? '份烧录报告' : '个日志会话'}` + (result.skipped ? `，跳过 ${result.skipped} 项` : '') + (result.failed.length ? `，失败 ${result.failed.length} 项` : '') + '。';
       cleanupFailures.value = result.failed;
     } catch (error) {
-      cleanupMessage.value = '未能清理日志：' + error.message;
+      cleanupMessage.value = '清理失败：' + error.message;
     } finally {
       cleanupBusy.value = false;
     }

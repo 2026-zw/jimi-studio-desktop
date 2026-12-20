@@ -434,3 +434,34 @@ pub(crate) fn github_release(repo: &str) -> io::Result<(u16, Option<String>)> {
         .map(|(_, value)| value);
     Ok((response.status, location))
 }
+
+pub(crate) fn github_release_metadata(repo: &str, release: &str) -> io::Result<serde_json::Value> {
+    let response = send(
+        HttpRequest {
+            method: "GET".into(),
+            url: format!("https://api.github.com/repos/{repo}/releases/{release}"),
+            headers: vec![("Accept".into(), "application/vnd.github+json".into())],
+            follow_redirects: false,
+        },
+        &[],
+    )?;
+    if response.status != 200 || response.truncated {
+        return Err(io::Error::other(format!(
+            "无法检查官方组件更新（HTTP {}），请稍后重试",
+            response.status
+        )));
+    }
+    Ok(serde_json::from_str(&response.body)?)
+}
+
+pub(crate) fn release_notes(release: &serde_json::Value) -> Option<String> {
+    let notes = release["body"].as_str()?.trim();
+    (!notes.is_empty()).then(|| {
+        let mut chars = notes.chars();
+        let mut text: String = chars.by_ref().take(12_000).collect();
+        if chars.next().is_some() {
+            text.push_str("\n…");
+        }
+        text
+    })
+}

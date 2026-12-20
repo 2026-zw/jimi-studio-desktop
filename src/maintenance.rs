@@ -118,7 +118,7 @@ pub struct HistoryEntry {
     pub key: String,
     pub bytes: u64,
     #[serde(skip)]
-    pub directory: PathBuf,
+    pub path: PathBuf,
 }
 
 const SESSION_FILES: [&str; 4] = [
@@ -158,11 +158,15 @@ fn recording_still_open(directory: &Path) -> bool {
     matches!(fs::File::open(directory.join(".recording")), Err(error) if error.kind() != io::ErrorKind::NotFound)
 }
 
-pub fn old_sessions(root: &Path, retention_days: u32) -> io::Result<Vec<HistoryEntry>> {
+fn retention_cutoff(retention_days: u32) -> io::Result<SystemTime> {
     if !(1..=3650).contains(&retention_days) {
         return Err(io::Error::other("保留天数须在 1 到 3650 之间"));
     }
-    let cutoff = SystemTime::now() - Duration::from_secs(u64::from(retention_days) * 86_400);
+    Ok(SystemTime::now() - Duration::from_secs(u64::from(retention_days) * 86_400))
+}
+
+pub fn old_sessions(root: &Path, retention_days: u32) -> io::Result<Vec<HistoryEntry>> {
+    let cutoff = retention_cutoff(retention_days)?;
     let canonical_root = root.canonicalize()?;
     let mut found = Vec::new();
     for session in agent::sessions(root, None)? {
@@ -194,7 +198,7 @@ pub fn old_sessions(root: &Path, retention_days: u32) -> io::Result<Vec<HistoryE
             found.push(HistoryEntry {
                 key: format!("{}/{}", session.info.port, session.session_id),
                 bytes: metadata.len(),
-                directory: directory.to_path_buf(),
+                path: directory.to_path_buf(),
             });
         }
     }
@@ -203,30 +207,101 @@ pub fn old_sessions(root: &Path, retention_days: u32) -> io::Result<Vec<HistoryE
 
 pub fn delete_history(root: &Path, entry: &HistoryEntry) -> io::Result<()> {
     let canonical_root = root.canonicalize()?;
-    if entry
-        .directory
-        .canonicalize()?
-        .parent()
-        .and_then(Path::parent)
-        != Some(canonical_root.as_path())
-        || !has_recording_layout(&entry.directory)?
-        || recording_still_open(&entry.directory)
+    if entry.path.canonicalize()?.parent().and_then(Path::parent) != Some(canonical_root.as_path())
+        || !has_recording_layout(&entry.path)?
+        || recording_still_open(&entry.path)
     {
         return Err(io::Error::other("会话目录已变化，请重新检查"));
     }
     for name in SESSION_FILES {
-        match fs::remove_file(entry.directory.join(name)) {
+        match fs::remove_file(entry.path.join(name)) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
-    fs::remove_dir(&entry.directory)
+    fs::remove_dir(&entry.path)
+}
+
+fn flash_report_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let valid_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".log"))
+        .and_then(|stem| stem.split_once('-'))
+        .is_some_and(|(port, time)| {
+            agent::normalize_port(port).as_deref() == Some(port)
+                && time.split('-').map(str::len).eq([8, 6, 9])
+                && time
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'-')
+        });
+    let metadata = fs::symlink_metadata(path)?;
+    if !valid_name
+        || !metadata.is_file()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(io::Error::other("不是可清理的烧录报告"));
+    }
+    Ok(metadata)
+}
+
+pub fn old_flash_reports(root: &Path, retention_days: u32) -> io::Result<Vec<HistoryEntry>> {
+    let cutoff = retention_cutoff(retention_days)?;
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Ok(metadata) = flash_report_metadata(&path) else {
+            continue;
+        };
+        if metadata.modified().is_ok_and(|mtime| mtime < cutoff) {
+            found.push(HistoryEntry {
+                key: entry.file_name().to_string_lossy().into_owned(),
+                bytes: metadata.len(),
+                path,
+            });
+        }
+    }
+    Ok(found)
+}
+
+pub fn delete_flash_report(root: &Path, entry: &HistoryEntry) -> io::Result<()> {
+    flash_report_metadata(&entry.path)?;
+    if entry.path.canonicalize()?.parent() != Some(root.canonicalize()?.as_path()) {
+        return Err(io::Error::other("报告路径已变化，请重新检查"));
+    }
+    fs::remove_file(&entry.path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_cleanup_keeps_recent_and_unrecognized_files() -> io::Result<()> {
+        let root = std::env::current_dir()?
+            .join("target")
+            .join(format!("report-cleanup-test-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let old = root.join("COM12-20261213-132031-000123456.log");
+        let fresh = root.join("COM56-20261216-132031-000123456.log");
+        let manual = root.join("manual.log");
+        for path in [&old, &manual] {
+            fs::File::create(path)?
+                .set_modified(SystemTime::now() - Duration::from_secs(32 * 86_400))?;
+        }
+        fs::File::create(&fresh)?;
+        let entries = old_flash_reports(&root, 30)?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, old);
+        delete_flash_report(&root, &entries[0])?;
+        assert!(!old.exists() && fresh.is_file() && manual.is_file());
+        for path in [fresh, manual] {
+            fs::remove_file(path)?;
+        }
+        fs::remove_dir(root)
+    }
 
     #[test]
     fn cleanup_keeps_active_and_unrecognized_files() {
@@ -257,7 +332,7 @@ mod tests {
 
         let eligible = old_sessions(&root, 7).unwrap();
         assert_eq!(eligible.len(), 1);
-        assert_eq!(eligible[0].directory, old);
+        assert_eq!(eligible[0].path, old);
         delete_history(&root, &eligible[0]).unwrap();
         assert!(!old.exists());
         assert!(active.join("serial.jsonl").is_file());

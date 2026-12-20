@@ -165,19 +165,22 @@ impl Studio {
                                 }
                             });
                         });
-                    } else if matches!(
-                        route,
-                        "/desktop/download"
-                            | "/desktop/cleanup-preview"
-                            | "/desktop/cleanup-logs"
-                            | "/desktop/send"
-                            | "/desktop/restore-monitor"
-                            | "/desktop/reconnect"
-                            | "/desktop/search-logs"
-                            | "/desktop/export-log-text"
-                            | "/desktop/update"
-                            | "/desktop/update/download"
-                    ) {
+                    } else if route == "/desktop/mirror"
+                        || route.starts_with("/desktop/mirror/")
+                        || matches!(
+                            route,
+                            "/desktop/download"
+                                | "/desktop/cleanup-preview"
+                                | "/desktop/cleanup-logs"
+                                | "/desktop/send"
+                                | "/desktop/restore-monitor"
+                                | "/desktop/reconnect"
+                                | "/desktop/search-logs"
+                                | "/desktop/export-log-text"
+                                | "/desktop/update"
+                                | "/desktop/update/download"
+                        )
+                    {
                         let backend = backend.clone();
                         std::thread::spawn(move || responder.respond(backend.handle(request)));
                     } else if route.starts_with("/desktop/") {
